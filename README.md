@@ -8,6 +8,8 @@ Godfather 是一个**本地小模型微调工作台**。你不用自己拼一堆
 - **Markdown → LaTeX（`markdown_to_latex`）**：专门处理科研/中文排版场景，自带确定性规则与 Pandoc 转换、沙箱化 XeLaTeX 编译出 PDF、原稿/产物对照批注与局部修补。
 - **Cordis 插件扩展**：底层按轻量化 IoC 微内核设计，想加新的任务场景或模型提供方，往 `plugins/` 里放一个带 `apply(ctx)` 的 `.py` 文件就能在页面里热插拔挂载，不用改框架主代码。
 
+![Godfather 系统架构全景](docs/img/01-架构全景.png)
+
 ---
 
 ## 为什么不直接手写几个脚本微调？
@@ -70,6 +72,16 @@ uv pip install -e ".[train,qlora]"
 
 ## 日常使用四步走
 
+![一键训练轮次闭环](docs/img/02-一键训练轮次流.png)
+
+```mermaid
+flowchart LR
+    A["1. 新建项目\n通用微调 / LaTeX"] --> B["2. 导入材料\n自动配对 TeX 或严格 JSONL"]
+    B --> C["3. 一键试跑与训练\n聚类快照 -> QLoRA -> 教师抽检"]
+    C --> D["4. 待决策 & 批注\n人机核对缺陷后追加再训"]
+    C --> E["高级：导出与评测\nGGUF -> Ollama -> 同场对比"]
+```
+
 1. **新建项目**：左上角点「新建项目」，选「通用微调」或「Markdown → LaTeX」。
 2. **导入材料**（左侧 **「材料」**）：支持一次导入多个文件或整个文件夹。
    - 通用微调项目直接传带答案的 `.jsonl` / `.json` / `.csv` / 文本。
@@ -95,7 +107,7 @@ uv pip install -e ".[train,qlora]"
 | 查看轮次进度或订阅事件 | `GET /api/projects/{id}/rounds` 或 `GET /api/events?project_id={id}` |
 | 读取待人工确认的问题 | `GET /api/projects/{id}/questions` |
 
-细粒度直接导入已审核 JSONL、训练前预检（`POST /api/training/preflight`）及完整 PowerShell 自动化脚本见 [训练准备审查与 Agent 调用](docs/09-training-readiness.md)。
+细粒度直接导入已审核 JSONL、训练前预检（`POST /api/training/preflight`）及完整 PowerShell 自动化脚本见 [训练、导出、评测与 Agent 调用](docs/08-m1-training.md)。
 
 ---
 
@@ -113,15 +125,8 @@ uv pip install -e ".[dev]"
 
 | 文档 | 内容说明 |
 | --- | --- |
-| [新手上手指南](docs/00-新手指南.md) | 左侧栏每个页面干什么用、一步步操作指引 |
-| [系统架构与安全边界](docs/01-architecture.md) | Cordis 微内核、任务队列、前后端结构与不可突破的约束 |
-| [数据模型与切分规则](docs/02-data-model.md) | SQLite 全部核心表说明、修订追踪与防泄漏聚类逻辑 |
-| [API 与实时事件参考](docs/03-api-and-events.md) | 全部 `/api/*` 接口分组说明、鉴权与 SSE 事件格式 |
-| [任务包详解（LaTeX 与通用 SFT）](docs/04-taskpack-latex.md) | 生成模式、组装编译、四层质量校验与文本解析边界 |
-| [项目阶段与能力边界](docs/05-stages-acceptance.md) | 哪些功能已真跑通、哪些暂未实现，不虚报能力 |
-| [Windows 环境与 LaTeX 排障](docs/06-windows-latex.md) | Windows AppContainer 沙箱原理、MiKTeX / CUDA / llama.cpp 配置 |
-| [M1 训练、导出与评测指南](docs/08-m1-training.md) | 一键轮次与高级训练链路、GGUF 导出踩坑、配对评测口径 |
-| [训练准备审查与 Agent 示例](docs/09-training-readiness.md) | 正式开训前必须核实的检查清单与 PowerShell 调用示例 |
-| [验证与审查记录](docs/07-verification-log.md) | 历次多轮实测、对抗式代码审查与回归验证档案 |
+| [系统架构、数据模型与鉴权](docs/01-architecture.md) | Cordis 微内核、SQLite 核心表、防泄漏并查集、LAN 鉴权与安全边界 |
+| [任务包与 Windows 安全沙箱](docs/04-taskpack-latex.md) | `markdown_to_latex` 与 `general_sft` 流水线、四层校验、AppContainer 沙箱与 TeX/CUDA 排障 |
+| [训练、导出、评测与 Agent 调用](docs/08-m1-training.md) | 一键轮次与高级训练链路、GGUF 导出踩坑、配对评测口径、开训核查清单与 PowerShell 示例 |
 | [外部插件开发说明](plugins/README.md) | 如何在 `./plugins/` 下编写热插拔 Cordis 任务包 |
 | [LaTeX 模板覆盖说明](config/templates/README.md) | 如何在 `./config/templates/` 自定义导言区模板 |

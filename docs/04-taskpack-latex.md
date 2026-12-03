@@ -6,6 +6,8 @@ Godfather 内置两个开箱即用的 Cordis 任务包。本文用平实语言�
 
 ## 一、`markdown_to_latex` 任务包
 
+![Markdown 到 LaTeX 转换与隔离编译](img/03-LaTeX转换与安全沙箱.png)
+
 定位：解决中文与科技类 Markdown 转 LaTeX 时公式乱拆、表格崩溃、`ctex` 字体找不到、编译失败却被当成成功、改一点却把全篇搞乱的问题。
 
 ### 1. 四种生成模式（分别记录、各自算账）
@@ -44,6 +46,17 @@ Godfather 内置两个开箱即用的 Cordis 任务包。本文用平实语言�
 
 ### 4. 批注、待决策与修订边界
 
+```mermaid
+flowchart TD
+    A["PDF 框选 / TeX 划词保存批注\n绑定 artifact_revision + bbox"] --> B{"是否已确认关联源块\nconfirmed ?"}
+    B -->|needs_review| C["禁止静默修订\n需人工勾选确认 block_ids"]
+    C --> B
+    B -->|confirmed| D["POST /annotations/{id}/accept\n教师按意见只改定位块"]
+    D --> E["写回新版 document_revision\n重新组装 + 沙箱编译 + 4层检查"]
+    E -->|通过| F["生成样本\nlabel_origin = human_reviewed_teacher"]
+    E -->|失败| G["标注失败保留 .tex/.log\n队列标为 failed 等排查"]
+```
+
 - 在工作区「批注工作台」中，左边固定对照原稿或配对 TeX，右边支持在 PDF 画框或在生成的 `.tex` 源码里直接划选片段写缺陷描述；保存后会记录在 `annotations` 表中（强绑定产物 `artifact_revision` 与坐标，防止文件重排错位）。
 - 对需要多块联合修订的场景，底层 `/api/annotations/{id}/accept` 接口会强制要求 `source_block_candidates` 处于 `confirmed` 状态，只改定位到的代码块并重编验证后记为 `human_reviewed_teacher`。
 - 若策略开启 `validator_config.wait_on_teacher_questions: true`，教师遇到歧义返回问题时会把任务暂停成可恢复的 `waiting_user`，用户到「待决策」回答后用 `/api/jobs/{id}/resume` 从当前轮次继续。
@@ -58,3 +71,44 @@ Godfather 内置两个开箱即用的 Cordis 任务包。本文用平实语言�
   1. **直接导入已审核样本（推荐已有干净数据时使用）**：通过 `POST /api/projects/{id}/datasets/labeled` 上传每行一个 JSON 对象的 UTF-8 JSONL（严格要求非空 `instruction` 与 `output`，可选 `input` / `system` / `source_group_id`），逐行 Pydantic 校验并按内容指纹去重后直接标为 `accepted`。
   2. **常规材料页导入（需要加工或混合格式时）**：导入 `.jsonl` / `.json` / `.csv` / `.tsv` / `.md` / `.txt`，`parse_sft_source_items` 会自动识别常见的 `messages`、`instruction/input/output`、`prompt/response`、`question/answer` 或分隔符文本，在「训练」页点击试跑/正式训练或按 `rule_only` / `tool_assisted` / `teacher_direct` 跑生成入库。
 - **专用评测指标**：除了非空率之外，还会计算参考文本字符相似度（`mean_similarity`）与参考为 `{...}` / `[...]` 时的 JSON 格式合法率。
+
+---
+
+## 三、Windows 原生 TeX 安全沙箱与环境排障
+
+Godfather 面向原生 Windows（PowerShell，Python 3.10–3.13）做了专门适配与沙箱隔离，覆盖 XeLaTeX 编译、Pandoc 表格兼容、本地 CUDA 训练与 `llama.cpp` 导出。
+
+### 1. Windows 原生 TeX 编译隔离沙箱（`win_sandbox.py`）
+
+```mermaid
+flowchart LR
+    Host["Godfather 进程"] -->|新建临时 AppContainer + JobObject| Box["受限编译进程\nxelatex.EXE -no-shell-escape"]
+    Box -->|只读 RX: godfatherTexToolchain| Y["虚拟盘 Y:\nTeX 工具链目录"]
+    Box -->|完整读写 F| Z["虚拟盘 Z:\n当前作业 work_dir + TEMP + TEXMFVAR"]
+    Box -.->|OS 拦截拒绝 + openin_any=p| Deny["用户目录 / 仓库代码 / 网络代理"]
+    Host -.->|初始化报错 SandboxInitError| Fail["fail-closed 直接报错\n不回退无隔离执行"]
+```
+
+只要在 Windows 上调用 `compile_tex()`，框架就会强制启用 **OS 级隔离沙箱**：
+
+1. **临时 AppContainer 配置档**：每次编译生成独立名字的 `CreateAppContainerProfile`，编译完成在 `finally` 里销毁，默认无权读写用户目录、其他项目或网络代理环境。
+2. **最小权限 ACL**：用固定能力 SID `godfatherTexToolchain`（`DeriveCapabilitySidsFromName`）仅对 TeX 工具链根目录授只读执行 `(OI)(CI)RX`（跳过已自带 `ALL APPLICATION PACKAGES` 权限的 `C:\Windows`）；只对当次作业 `work_dir` 授完整控制 `(OI)(CI)F`，并把 `TEMP` / `TMP` / `LOCALAPPDATA` / `USERPROFILE` / `TEXMFVAR` / `TEXMFCACHE` 全重定向进 `work_dir`。
+3. **虚拟盘符映射（`subst`）**：Kpathsea 初始化会向上枚举路径，AppContainer 在受限祖先目录下可能被拦；沙箱在空闲盘符 `Z:`..`M:` 上用 `subst` 分别映射 `work_dir` 与工具链目录，并重写 `args`、`PATH` 与 `TEXMFCNF`（正斜杠）。
+4. **Desktop 与环境块细节**：设置 `lpDesktop = "WinSta0\\Default"` 避免后台服务启动时报 `0xC0000142`；按大小写不敏感字典序构造 Unicode 环境块，`.cmd` / `.bat` 走 `%COMSPEC% /c`。
+5. **JobObject 与 Fail-Closed**：附加 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 超时强杀整棵进程树；沙箱初始化任一步抛 `SandboxInitError` 时**直接返回 `exit_code = -5`，绝不降级无隔离运行**。
+
+> **排障提示**：如果 TeX Live 装在普通用户无权改 ACL 的受保护目录，首次配置工具链权限可能报 `SandboxInitError`。确保工具链目录对 `ALL APPLICATION PACKAGES` 或 `godfatherTexToolchain` 开放只读执行，或将 TeX Live 装在用户可写目录。
+
+### 2. TeX Live / MiKTeX & Pandoc 常见问题
+
+- **`TEXMFCNF` 分号分隔**：Windows 必须用分号 `;` 拼接（POSIX 才用 `:`），临时 `texmf.cnf` 目录恒插在最前面保证 `openin_any = p` 生效，且清除全部代理环境变量。
+- **MiKTeX 自动装包**：第一次编译缺 `.sty` 时，在 **MiKTeX Console → Settings → General** 将 *Always install missing packages on-the-fly* 设为开启；后台无界面模式 `-interaction=nonstopmode` 无法点击安装弹窗。
+- **中文模板字体（`fontset: auto`）**：Windows 下 `preamble_zh_ctex` 自动选用 `ctex` 自带的 `windows` 字体方案，无需手工装 Linux `fandol`。
+
+### 3. Windows 本地 CUDA 微调与 `llama.cpp` 导出
+
+1. **安装顺序不能反**：先按显卡驱动装好 CUDA 版 PyTorch（例如 RTX 50 系列用 `cu128` 源装 `torch==2.7.1`），再执行 `uv pip install -e ".[train,qlora]"`。
+2. **子进程编码与 Socket 修复**：`TrainingBackend.env_for_run()` 会强制注入 `PYTHONUTF8=1`，并透传 `SystemRoot`、`WINDIR`、`COMSPEC`、`USERPROFILE`、`TEMP`、`CUDA_VISIBLE_DEVICES`，避免 `import torch` 报 `WinError 10106` 或中文 JSONL 读取编码错误。
+3. **`llama.cpp` 导出路径**：在网页 **「设置 → 模型接入」** 或 `config.yaml` 中将 `export.llama_cpp_dir` 指向包含 `convert_hf_to_gguf.py` 的仓库根目录，程序会自动在根目录与 `build\bin\Release\` 等常见 CMake 子目录查找 `llama-quantize.exe`。
+
+*(注：若在 WSL2 桥接调用 Windows TeX Live，`compiler.py` 保留了 `wslpath` 与 PowerShell 跨界兼容；常规 Windows 部署建议直接用原生 Windows Python + `.venv`。)*

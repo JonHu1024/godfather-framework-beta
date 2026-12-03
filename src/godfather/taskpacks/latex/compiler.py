@@ -8,7 +8,7 @@
 - 超时即终止并标记失败，不允许无限自修复。
 
 诚实说明：Windows 缺少 rlimit 等价物，严格隔离建议使用 WSL2 / Linux worker，
-详见 docs/06-windows-latex.md。
+详见 docs/04-taskpack-latex.md。
 """
 from __future__ import annotations
 

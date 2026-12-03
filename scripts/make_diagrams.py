@@ -1,11 +1,12 @@
-"""生成架构图（PNG）。
+"""生成架构与流程全景图（PNG）。
 
-为什么不用 AI 生图：架构图的价值在于**准确**（每个方框都要对应真实模块），
-生成式模型画出来的图细节经常是错的。这里的图由代码画出来，
-改代码时图跟着改，不会过期。
+为什么不用 AI 随意生图：架构图的价值在于每个节点都与代码模块一一对应；
+用脚本绘制可以在模块演进时随时重跑脚本刷新图片，保证文档图文不错位。
 
-用法：python scripts/make_diagrams.py
-输出：docs/img/*.png
+用法：
+    python scripts/make_diagrams.py
+输出：
+    docs/img/*.png
 """
 from __future__ import annotations
 
@@ -13,6 +14,7 @@ import sys
 from pathlib import Path
 
 import matplotlib
+
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib import font_manager
@@ -21,44 +23,66 @@ from matplotlib.patches import FancyArrowPatch, FancyBboxPatch
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "docs" / "img"
 
-# ---- 字体：优先微软雅黑，找不到就退回常见中文字体 ----
+# ---- 字体：兼容原生 Windows、WSL 与常见 Linux 发行版 ----
 CANDIDATES = [
-    "/home/jon_hu/.local/share/fonts/msyh.ttc",
+    r"C:\Windows\Fonts\msyh.ttc",
+    r"C:\Windows\Fonts\msyhbd.ttc",
+    r"C:\Windows\Fonts\Deng.ttf",
+    r"C:\Windows\Fonts\simhei.ttf",
     "/mnt/c/Windows/Fonts/msyh.ttc",
+    "/home/jon_hu/.local/share/fonts/msyh.ttc",
     "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
 ]
-for path in CANDIDATES:
-    if Path(path).exists():
+for font_path in CANDIDATES:
+    if Path(font_path).exists():
         try:
-            font_manager.fontManager.addfont(path)
-            name = font_manager.FontProperties(fname=path).get_name()
+            font_manager.fontManager.addfont(font_path)
+            name = font_manager.FontProperties(fname=font_path).get_name()
             plt.rcParams["font.sans-serif"] = [name]
             break
         except Exception:  # noqa: BLE001
             continue
 plt.rcParams["axes.unicode_minus"] = False
 
-# ---- 配色（与网页风格一致：深色底 + 青色强调） ----
-BG = "#0f1218"
-BOX_EDGE = "#2b3442"
-BOX_FACE = "#171d26"
-ACCENT = "#4ec9b0"
-ACCENT2 = "#7aa2f7"
-WARN = "#f2c14e"
-TEXT = "#d7dde8"
-MUTED = "#8b95a5"
+# ---- 配色（克制深灰对比面板 + 清晰语义强调） ----
+BG = "#111318"
+BOX_EDGE = "#2c3340"
+BOX_FACE = "#191d24"
+INNER_FACE = "#14181f"
+ACCENT = "#4fd1a5"
+ACCENT2 = "#6ea8fe"
+WARN = "#f4b942"
+DANGER = "#ef6b6b"
+TEXT = "#eef2f6"
+MUTED = "#98a2b3"
 
-fig_w = 12.0
+FIG_W = 13.0
 
 
-def box(ax, x, y, w, h, title, subtitle="", edge=BOX_EDGE, face=BOX_FACE,
-        title_color=TEXT, dashed=False, title_size=12, sub_size=9.5):
-    """画一个圆角方框，返回它的中心点。"""
+def box(
+    ax,
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    title: str,
+    subtitle: str = "",
+    *,
+    edge: str = BOX_EDGE,
+    face: str = BOX_FACE,
+    title_color: str = TEXT,
+    dashed: bool = False,
+    title_size: float = 11.5,
+    sub_size: float = 8.8,
+) -> tuple[float, float]:
+    """画圆角卡片，返回中心坐标 (cx, cy)。"""
     patch = FancyBboxPatch(
-        (x, y), w, h,
-        boxstyle="round,pad=0.012,rounding_size=0.02",
-        linewidth=1.4,
+        (x, y),
+        w,
+        h,
+        boxstyle="round,pad=0.01,rounding_size=0.018",
+        linewidth=1.35,
         edgecolor=edge,
         facecolor=face,
         linestyle="--" if dashed else "-",
@@ -66,35 +90,97 @@ def box(ax, x, y, w, h, title, subtitle="", edge=BOX_EDGE, face=BOX_FACE,
     )
     ax.add_patch(patch)
     if subtitle:
-        ax.text(x + w / 2, y + h * 0.62, title, ha="center", va="center",
-                color=title_color, fontsize=title_size, weight="bold", zorder=3)
-        ax.text(x + w / 2, y + h * 0.28, subtitle, ha="center", va="center",
-                color=MUTED, fontsize=sub_size, zorder=3)
+        lines_n = subtitle.count("\n") + 1
+        title_ratio = 0.84 if lines_n >= 4 else (0.72 if lines_n == 3 else 0.65)
+        sub_ratio = 0.40 if lines_n >= 4 else (0.32 if lines_n == 3 else 0.29)
+        ax.text(
+            x + w / 2,
+            y + h * title_ratio,
+            title,
+            ha="center",
+            va="center",
+            color=title_color,
+            fontsize=title_size,
+            weight="bold",
+            parse_math=False,
+            zorder=3,
+        )
+        ax.text(
+            x + w / 2,
+            y + h * sub_ratio,
+            subtitle,
+            ha="center",
+            va="center",
+            color=MUTED,
+            fontsize=sub_size,
+            linespacing=1.35,
+            parse_math=False,
+            zorder=3,
+        )
     else:
-        ax.text(x + w / 2, y + h / 2, title, ha="center", va="center",
-                color=title_color, fontsize=title_size, weight="bold", zorder=3)
+        ax.text(
+            x + w / 2,
+            y + h / 2,
+            title,
+            ha="center",
+            va="center",
+            color=title_color,
+            fontsize=title_size,
+            weight="bold",
+            parse_math=False,
+            zorder=3,
+        )
     return (x + w / 2, y + h / 2)
 
 
-def arrow(ax, p1, p2, label="", color=ACCENT, style="-|>", rad=0.0, lx=0.0, ly=0.0,
-          fontsize=8.5, dashed=False):
-    ax.add_patch(FancyArrowPatch(
-        p1, p2, arrowstyle=style, mutation_scale=13,
-        linewidth=1.3, color=color,
-        connectionstyle=f"arc3,rad={rad}",
-        linestyle="--" if dashed else "-",
-        shrinkA=3, shrinkB=3, zorder=1,
-    ))
+def arrow(
+    ax,
+    p1: tuple[float, float],
+    p2: tuple[float, float],
+    label: str = "",
+    *,
+    color: str = ACCENT,
+    style: str = "-|>",
+    rad: float = 0.0,
+    lx: float = 0.0,
+    ly: float = 0.0,
+    fontsize: float = 8.6,
+    dashed: bool = False,
+) -> None:
+    ax.add_patch(
+        FancyArrowPatch(
+            p1,
+            p2,
+            arrowstyle=style,
+            mutation_scale=13,
+            linewidth=1.35,
+            color=color,
+            connectionstyle=f"arc3,rad={rad}",
+            linestyle="--" if dashed else "-",
+            shrinkA=3,
+            shrinkB=3,
+            zorder=1,
+        )
+    )
     if label:
         mx = (p1[0] + p2[0]) / 2 + lx
         my = (p1[1] + p2[1]) / 2 + ly
-        ax.text(mx, my, label, ha="center", va="center", color=color,
-                fontsize=fontsize, zorder=4,
-                bbox=dict(boxstyle="round,pad=0.18", fc=BG, ec="none", alpha=0.92))
+        ax.text(
+            mx,
+            my,
+            label,
+            ha="center",
+            va="center",
+            color=color,
+            fontsize=fontsize,
+            parse_math=False,
+            zorder=4,
+            bbox=dict(boxstyle="round,pad=0.2", fc=BG, ec="none", alpha=0.92),
+        )
 
 
-def new_fig(height):
-    fig, ax = plt.subplots(figsize=(fig_w, height), dpi=150)
+def new_fig(height: float):
+    fig, ax = plt.subplots(figsize=(FIG_W, height), dpi=160)
     fig.patch.set_facecolor(BG)
     ax.set_facecolor(BG)
     ax.set_xlim(0, 1)
@@ -103,275 +189,366 @@ def new_fig(height):
     return fig, ax
 
 
-def save(fig, name):
+def save(fig, name: str) -> Path:
     OUT.mkdir(parents=True, exist_ok=True)
     path = OUT / name
-    fig.savefig(path, facecolor=BG, bbox_inches="tight", pad_inches=0.18)
+    fig.savefig(path, facecolor=BG, bbox_inches="tight", pad_inches=0.22)
     plt.close(fig)
     print(f"  写出 {path.relative_to(ROOT)}")
     return path
 
 
 # ==========================================================================
-# 图 1：架构全景
+# 图 1：系统架构全景（Cordis 微内核 + 前后端 + 外部执行边界）
 # ==========================================================================
-def diagram_architecture():
-    fig, ax = new_fig(7.6)
+def diagram_architecture() -> Path:
+    fig, ax = new_fig(8.0)
+    ax.text(0.5, 0.965, "Godfather 系统架构全景", ha="center", va="center", color=TEXT, fontsize=17, weight="bold")
+    ax.text(
+        0.5,
+        0.926,
+        "浏览器界面 → FastAPI 路由与鉴权 → Cordis 微内核 + AppContext → 插件任务包 → 本地外部工具",
+        ha="center",
+        va="center",
+        color=MUTED,
+        fontsize=10,
+    )
 
-    ax.text(0.5, 0.965, "Godfather 架构全景", ha="center", va="center",
-            color=TEXT, fontsize=17, weight="bold")
-    ax.text(0.5, 0.925, "浏览器  →  API  →  应用上下文  →  能力模块  →  外部程序",
-            ha="center", va="center", color=MUTED, fontsize=10)
+    lx, lw = 0.03, 0.59
+    rx, rw = 0.71, 0.26
 
-    LX, LW = 0.03, 0.58          # 左侧主体区
-    RX, RW = 0.68, 0.29          # 右侧外部程序区
+    # 1. 浏览器层
+    box(
+        ax,
+        lx,
+        0.76,
+        lw,
+        0.115,
+        "浏览器工作台（web/ 原生 ES 模块 + 内置 PDF.js）",
+        "工作区：训练 · 材料 · 待决策 · 批注工作台    |    高级：转换规则 · 数据版本 · 模型与评测",
+        edge=ACCENT,
+        title_size=11.5,
+    )
 
-    # ---- 浏览器 ----
-    box(ax, LX, 0.74, LW, 0.135,
-             "浏览器（零构建：原生 ES 模块 + 本地 PDF.js）",
-             "使用指南 · 总览 · 材料 · 文档 · 队列 · 工作台 · 策略 · 数据集 · 训练与模型 · 收件箱",
-             edge=ACCENT, title_size=12)
+    # 2. FastAPI 层
+    box(
+        ax,
+        lx,
+        0.60,
+        lw,
+        0.105,
+        "FastAPI 路由与安全边界（api/ + app.py）",
+        "回环 Origin 校验 · --lan 项目级 8 位配对码 · REST 参数校验 · /api/events SSE 实时流",
+        edge=BOX_EDGE,
+        title_size=11,
+    )
 
-    # ---- API ----
-    box(ax, LX, 0.585, LW, 0.105,
-              "FastAPI 路由层  api/",
-              "projects · pipeline · events · training · scope（只做校验 / 鉴权 / 转发）")
-
-    # ---- 应用上下文 ----
-    core_y, core_h = 0.315, 0.205
-    box(ax, LX, core_y, LW, core_h, "", edge=ACCENT2)
-    ax.text(LX + 0.018, core_y + core_h - 0.035, "应用上下文 AppContext（唯一的“总闸”）",
-            ha="left", va="center", color=ACCENT2, fontsize=11, weight="bold", zorder=3)
+    # 3. Cordis + AppContext 核心底座
+    core_y, core_h = 0.34, 0.205
+    box(ax, lx, core_y, lw, core_h, "", edge=ACCENT2)
+    ax.text(
+        lx + 0.018,
+        core_y + core_h - 0.032,
+        "Cordis 微内核 & AppContext（IoC 服务总线 · EffectScope 热卸载 · 共享底座）",
+        ha="left",
+        va="center",
+        color=ACCENT2,
+        fontsize=10.5,
+        weight="bold",
+        zorder=3,
+    )
     parts = [
-        (0.055, "db", "SQLite 元数据"),
-        (0.205, "store", "内容寻址产物仓库"),
-        (0.355, "queue", "任务队列（租约）"),
-        (0.505, "teacher", "教师网关 + 预算"),
+        (0.05, "db", "SQLite 元数据\n(20+ 表 WAL)"),
+        (0.195, "store", "内容寻址仓库\nartifacts / exports"),
+        (0.34, "queue", "任务队列\n租约 + 幂等键"),
+        (0.485, "teacher", "教师网关\n预算与缓存"),
     ]
-    pw = 0.135
-    core_centers = []
+    pw = 0.13
     for x, t, s in parts:
-        core_centers.append(box(ax, x, core_y + 0.028, pw, 0.075, t, s,
-                                 edge=ACCENT2, face="#131a24",
-                                 title_size=10, sub_size=7.8))
+        box(ax, x, core_y + 0.025, pw, 0.105, t, s, edge=ACCENT2, face=INNER_FACE, title_size=10, sub_size=7.8)
 
-    # ---- 能力模块 ----
+    # 4. 可插拔能力层
     caps = [
-        (0.055, "providers", "ollama / manual"),
-        (0.205, "taskpacks/latex", "解析·组装·编译·检查"),
-        (0.355, "policy", "策略包 · 偏好引擎"),
-        (0.505, "training", "训练·导出·评测·版本"),
+        (0.05, "taskpacks/latex", "Markdown→TeX\n沙箱编译 + 批注"),
+        (0.195, "taskpacks/general_sft", "通用指令微调\n多格式 + 严格JSONL"),
+        (0.34, "plugins/*.py", "外部热插拔扩展\n在线扫描 / 热重载"),
+        (0.485, "training + rounds", "一键轮次 · 数据聚类\n微调 · 导出 · 评测"),
     ]
-    cap_centers = []
     for x, t, s in caps:
-        cap_centers.append(box(ax, x, 0.175, pw, 0.075, t, s,
-                                edge=BOX_EDGE, title_size=10, sub_size=7.8))
+        box(ax, x, 0.145, pw, 0.125, t, s, edge=ACCENT, face=BOX_FACE, title_size=9.2, sub_size=7.8)
 
-    # 上下文 → 能力模块
-    for c, cap in zip(core_centers, cap_centers, strict=True):
-        arrow(ax, (c[0], core_y + 0.028), (cap[0], 0.25), color=MUTED)
+    # 底座 -> 能力层垂直连接
+    for x in (0.115, 0.26, 0.405, 0.55):
+        arrow(ax, (x, core_y + 0.025), (x, 0.273), color=MUTED)
 
-    # ---- 右侧：外部程序 ----
-    ax.text(RX + RW / 2, 0.885, "外部程序", ha="center", va="center",
-            color=WARN, fontsize=11, weight="bold")
+    # 层间主箭头
+    arrow(ax, (0.33, 0.76), (0.33, 0.708), "HTTP JSON + SSE", lx=0.09, ly=0.0, color=ACCENT)
+    arrow(ax, (0.33, 0.60), (0.33, 0.548), "鉴权后分发", lx=0.07, ly=0.0, color=ACCENT2)
+
+    # 5. 右侧外部进程 / 资源边界
+    ax.text(rx + rw / 2, 0.895, "外部进程与本地存储", ha="center", va="center", color=WARN, fontsize=11, weight="bold")
     exts = [
-        (0.755, "Ollama", "本地推理（教师 / 候选模型）"),
-        (0.625, "LaTeX 引擎", "MiKTeX / TeX Live（隔离编译）"),
-        (0.495, "Pandoc", "纯工具基线"),
-        (0.365, "基座模型", "HuggingFace 本地目录"),
-        (0.235, "训练数据", "冻结快照 JSONL"),
+        (0.75, "教师推理服务", "Ollama / DeepSeek / 百炼等 API"),
+        (0.60, "Windows TeX 沙箱", "AppContainer + subst + xelatex"),
+        (0.45, "Pandoc（可选）", "无标题 longtable 版本兼容"),
+        (0.30, "本地基座模型", "config.json + safetensors"),
+        (0.15, "训练 / 导出工具", "PyTorch QLoRA · llama.cpp · Ollama"),
     ]
-    ext_centers = []
     for y, t, s in exts:
-        ext_centers.append(box(ax, RX, y, RW, 0.085, t, s,
-                                edge=WARN, face="#201c14",
-                                title_size=10.5, sub_size=8))
+        box(ax, rx, y, rw, 0.095, t, s, edge=WARN, face="#1f1b13", title_size=10, sub_size=8)
 
-    # 能力模块 → 外部程序：走"总线"通道，所有连线共用一条竖线，互不交叉
+    # 右侧统一总线，不交叉连线
     bus_x = 0.648
-    # (起点 x, 起点 y, 终点 x, 终点 y, 说明)
-    links = [
-        (0.1225, 0.2125, 0.680, 0.7975, "调用教师"),   # providers → Ollama
-        (0.2725, 0.2125, 0.680, 0.6675, "编译"),       # taskpacks → LaTeX
-        (0.2725, 0.2125, 0.680, 0.5375, "工具基线"),   # taskpacks → Pandoc
-        (0.5725, 0.2125, 0.680, 0.4075, "读基座"),     # training → 基座模型
-        (0.5725, 0.2125, 0.680, 0.7975, "注册模型"),   # training → Ollama
-        (0.680, 0.2775, 0.640, 0.2125, "读快照"),       # 训练数据 → training
-    ]
-    for x0, y0, x1, y1, label in links:
-        ax.plot([x0, bus_x], [y0, y0], color=WARN, linewidth=1.3, zorder=1)
-        ax.plot([bus_x, bus_x], [y0, y1], color=WARN, linewidth=1.3, zorder=1)
-        arrow(ax, (bus_x, y1), (x1, y1), color=WARN, style="-", fontsize=8)
-        ax.text((bus_x + x1) / 2, y1 + 0.016, label, ha="center", va="center",
-                color=WARN, fontsize=8, zorder=4,
-                bbox=dict(boxstyle="round,pad=0.15", fc=BG, ec="none", alpha=0.95))
+    for y_dst, lbl in [
+        (0.797, "抽检/合成"),
+        (0.647, "安全编译"),
+        (0.497, "工具基线"),
+        (0.347, "读权重"),
+        (0.197, "训练/GGUF"),
+    ]:
+        ax.plot([lx + lw, bus_x], [0.22, 0.22], color=WARN, linewidth=1.35, zorder=1)
+        ax.plot([bus_x, bus_x], [0.22, y_dst], color=WARN, linewidth=1.35, zorder=1)
+        arrow(ax, (bus_x, y_dst), (rx - 0.004, y_dst), label=lbl, color=WARN, ly=0.022, fontsize=8)
 
-    # 层间箭头
-    arrow(ax, (0.32, 0.74), (0.32, 0.69), "REST / JSON + SSE 进度", lx=0.14, ly=0.008)
-    arrow(ax, (0.32, 0.585), (0.32, 0.52), "业务调用", lx=0.055, ly=0.0)
-
+    ax.text(
+        0.5,
+        0.045,
+        "安全红线：LaTeX 恒定禁 shell-escape · 局域网默认项目级配对隔离 · holdout 永不进训练集或提示词",
+        ha="center",
+        va="center",
+        color=MUTED,
+        fontsize=9.3,
+    )
     return save(fig, "01-架构全景.png")
 
 
 # ==========================================================================
-# 图 2：一次生成的数据流
+# 图 2：一键训练轮次闭环（材料 → 快照 → 训练 → 抽检 → 待决策）
 # ==========================================================================
-def diagram_pipeline():
-    fig, ax = new_fig(5.6)
-    ax.text(0.5, 0.955, "一次生成：数据从哪来、到哪去", ha="center", va="center",
-            color=TEXT, fontsize=16, weight="bold")
+def diagram_round_loop() -> Path:
+    fig, ax = new_fig(5.8)
+    ax.text(0.5, 0.95, "「材料 → 训练 → 纠偏」一键轮次闭环", ha="center", va="center", color=TEXT, fontsize=16, weight="bold")
+    ax.text(
+        0.5,
+        0.905,
+        "在网页「训练」页点击「试跑 3 步」或「开始训练」，后台串联执行以下全部环节",
+        ha="center",
+        va="center",
+        color=MUTED,
+        fontsize=9.5,
+    )
 
     steps = [
-        ("你的 Markdown", "原件不可变 + 内容哈希"),
-        ("解析成块", "block_id 稳定编号"),
-        ("按块生成", "四种模式分开记"),
-        ("组装 .tex", "记录行映射"),
-        ("隔离编译", "独立目录 · 禁 shell · 超时"),
-        ("四层检查", "工程 / 内容 / 版面 / 偏好"),
+        ("1. 导入与配对", "材料树自动配对\n同名 .md + .tex\n或严格 JSONL"),
+        ("2. 材料预处理", "有配对直接用\n缺 TeX 先跑规则\n编译检验是否可用"),
+        ("3. 聚类冻结快照", "并查集按内容聚合\n按簇切分防泄漏\ntrain / dev / holdout"),
+        ("4. 独立进程微调", "申请 GPU 串行锁\n只用 train 训 LoRA\n生成抽检预测文件"),
+        ("5. 教师抽检 5 条", "对比原答案与预测\n确认通过放行\n疑似缺陷进待决策"),
     ]
-    n = len(steps)
-    w, gap = 0.125, 0.032
-    x0 = 0.030
-    y, h = 0.66, 0.17
+    w, gap = 0.165, 0.03
+    x0, y, h = 0.028, 0.56, 0.24
     centers = []
     for i, (t, s) in enumerate(steps):
         x = x0 + i * (w + gap)
-        edge = ACCENT if i in (0, n - 1) else BOX_EDGE
-        centers.append(box(ax, x, y, w, h, t, s, edge=edge, title_size=10.5, sub_size=8))
+        edge = ACCENT if i in (0, 2, 3) else BOX_EDGE
+        centers.append(box(ax, x, y, w, h, t, s, edge=edge, title_size=10, sub_size=8))
     for a, b in zip(centers, centers[1:], strict=False):
-        arrow(ax, (a[0] + w / 2 + 0.004, y + h / 2), (b[0] - w / 2 - 0.004, y + h / 2),
-              color=ACCENT, style="-|>")
+        arrow(ax, (a[0] + w / 2 + 0.004, y + h / 2), (b[0] - w / 2 - 0.004, y + h / 2), color=ACCENT)
 
-    # 反馈回路：四层检查 → 用户批注 → 只改那一处 → 回到解析/生成
-    fb_y = 0.44
-    last_x = centers[-1][0]
-    rev_x = centers[1][0]
-    ax.plot([last_x, last_x], [y - 0.005, fb_y], color=WARN, linewidth=1.4, zorder=1)
-    ax.plot([last_x, rev_x], [fb_y, fb_y], color=WARN, linewidth=1.4, zorder=1)
-    arrow(ax, (rev_x, fb_y), (rev_x, y - 0.005), color=WARN)
-    ax.text(0.5, fb_y + 0.035,
-            "你在 PDF 上圈出“这里不对” → 教师只改这一处 → 重新编译 → 重新检查",
-            ha="center", va="center", color=WARN, fontsize=10, zorder=4,
-            bbox=dict(boxstyle="round,pad=0.25", fc=BG, ec="none", alpha=0.95))
+    # 分流框：待决策 & 批注工作台
+    box(
+        ax,
+        0.16,
+        0.24,
+        0.31,
+        0.18,
+        "「待决策」人工拍板",
+        "未编过的材料 + 教师拿不准的抽检样本\n左右并排对照原答案 vs 模型产物",
+        edge=WARN,
+        face="#1f1b13",
+        title_size=10.5,
+        sub_size=8.3,
+    )
+    box(
+        ax,
+        0.53,
+        0.24,
+        0.31,
+        0.18,
+        "「批注工作台」精细标缺陷",
+        "左看原稿 · 右看 PDF 或生成 TeX 源码\n框选位置或划词写说明 → 改好材料开下一轮",
+        edge=ACCENT2,
+        face=INNER_FACE,
+        title_size=10.5,
+        sub_size=8.3,
+    )
 
-    # 出口：一条训练样本
-    box(ax, 0.26, 0.145, 0.48, 0.155,
-              "一条训练样本",
-              "输入 Markdown + 完整 .tex + 来源标记（rule / teacher / 人工复核）",
-              edge=ACCENT, title_size=12, sub_size=9)
-    # 出口连线：折线（竖 → 横 → 下），不走曲线
-    out_right = 0.26 + 0.48
-    ax.plot([last_x, last_x], [fb_y - 0.005, 0.345], color=ACCENT, linewidth=1.3, zorder=1)
-    ax.plot([last_x, out_right - 0.03], [0.345, 0.345], color=ACCENT, linewidth=1.3, zorder=1)
-    arrow(ax, (out_right - 0.03, 0.345), (out_right - 0.03, 0.302), color=ACCENT)
+    arrow(ax, (centers[1][0], y), (0.28, 0.425), "不通过材料", color=WARN, dashed=True, lx=-0.04, ly=0.01)
+    arrow(ax, (centers[4][0], y), (0.36, 0.425), "疑似缺陷", color=WARN, dashed=True, lx=0.06, ly=0.01)
+    arrow(ax, (0.472, 0.33), (0.526, 0.33), "点开对照标注", color=ACCENT2, ly=0.025)
 
-    ax.text(0.5, 0.055,
-            "四种模式分别记、分别评：工具（Pandoc）的功劳不会被算到模型头上",
-            ha="center", va="center", color=MUTED, fontsize=9.5)
-    ax.text(0.5, 0.015,
-            "样本只有通过检查、并且被你接纳，才会进入训练集",
-            ha="center", va="center", color=MUTED, fontsize=9.5)
+    # 回流到下一轮（文字落在底部水平返回线正中，远离卡片）
+    ax.plot([0.685, 0.685], [0.24, 0.125], color=ACCENT, linewidth=1.35, zorder=1)
+    ax.plot([0.685, 0.11], [0.125, 0.125], color=ACCENT, linewidth=1.35, zorder=1)
+    arrow(ax, (0.11, 0.125), (0.11, 0.555), "", color=ACCENT)
+    ax.text(
+        0.40,
+        0.125,
+        "补齐材料后从当前累计样本重新训练",
+        ha="center",
+        va="center",
+        color=ACCENT,
+        fontsize=8.8,
+        parse_math=False,
+        zorder=4,
+        bbox=dict(boxstyle="round,pad=0.22", fc=BG, ec="none", alpha=0.95),
+    )
 
-    return save(fig, "02-生成流水线.png")
+    ax.text(
+        0.5,
+        0.04,
+        "关键保证：每轮默认从基座模型出发重新训练，防止轮次叠加遗忘；未审核通过的材料不会污染训练集",
+        ha="center",
+        va="center",
+        color=MUTED,
+        fontsize=9.2,
+    )
+    return save(fig, "02-一键训练轮次流.png")
 
 
 # ==========================================================================
-# 图 3：M1 训练链
+# 图 3：LaTeX 转换、表格兼容与 Windows 隔离沙箱
 # ==========================================================================
-def diagram_training():
-    fig, ax = new_fig(5.6)
-    ax.text(0.5, 0.95, "M1 训练链：快照 → 训练 → 导出 → 评测 → 激活", ha="center",
-            va="center", color=TEXT, fontsize=16, weight="bold")
+def diagram_latex_pipeline() -> Path:
+    fig, ax = new_fig(6.2)
+    ax.text(0.5, 0.955, "Markdown → LaTeX 转换、表格兼容与隔离编译", ha="center", va="center", color=TEXT, fontsize=16, weight="bold")
+
+    # 顶层主线 5 步
+    top = [
+        ("Markdown 原文", "稳定 block_id 分块\n公式/代码/表格不劈断"),
+        ("四种转换模式", "rule_only · pandoc\ntool_assisted · teacher"),
+        ("组装与模板", "表格显示公式转 \\displaystyle\ncalc + LTcaptype 兼容"),
+        ("OS 级编译沙箱", "Windows AppContainer\n+ subst + -no-shell-escape"),
+        ("四层检查 & 输出", "工程/内容/版面/偏好\n保留 .tex / PDF / .log"),
+    ]
+    w, gap = 0.165, 0.03
+    x0, y, h = 0.028, 0.64, 0.21
+    centers = []
+    for i, (t, s) in enumerate(top):
+        x = x0 + i * (w + gap)
+        edge = DANGER if i == 3 else (ACCENT if i in (0, 4) else BOX_EDGE)
+        centers.append(box(ax, x, y, w, h, t, s, edge=edge, title_size=9.8, sub_size=8))
+    for a, b in zip(centers, centers[1:], strict=False):
+        arrow(ax, (a[0] + w / 2 + 0.004, y + h / 2), (b[0] - w / 2 - 0.004, y + h / 2), color=ACCENT)
+
+    # 下方拆解：为什么表格与 Windows 沙箱不会再莫名崩溃
+    box(
+        ax,
+        0.03,
+        0.16,
+        0.44,
+        0.34,
+        "两类高频表格问题处理（assembler + pandoc_base）",
+        "1. 内联优先顺序：先剥离行内代码，再提取公式与图片，最后转粗斜体\n"
+        "   （防止代码里的 $HOME 或 * 被当成数学/强调标记）\n"
+        "2. 表格公式降级：表格单元内 $$...$$ / \\[...\\] → $\\displaystyle ...$\n"
+        "   同时将公式内裸 & 转义为 \\&，杜绝 Missing $ inserted\n"
+        "3. Pandoc 兼容：内置模板默认加载 calc 支持比例列宽；\n"
+        "   通过 kpsewhich 检测新版 longtable.sty，把 \\LTcaptype{none} 改为空值",
+        edge=ACCENT2,
+        face=INNER_FACE,
+        title_size=10.5,
+        sub_size=8.2,
+    )
+    box(
+        ax,
+        0.53,
+        0.16,
+        0.44,
+        0.34,
+        "Windows 隔离沙箱（win_sandbox.py）与失败回传",
+        "1. 每次编译新建临时 AppContainer，默认无权读写用户桌面/文档/仓库\n"
+        "2. 用 godfatherTexToolchain SID 仅对 TeX 工具链根目录授只读权限 (RX)\n"
+        "3. 用 subst 映射工作目录与工具链到空闲盘符，避开 Kpathsea 越级枚举\n"
+        "4. JobObject 绑定超强杀进程树；初始化失败直接 fail-closed 报错\n"
+        "5. 只要编译或四层检查判定 fail：队列同步标为 failed，\n"
+        "   但完整保留 .tex 与 .log 产物，可在队列/工作台直接点击诊断",
+        edge=DANGER,
+        face="#1e1517",
+        title_size=10.5,
+        sub_size=8.2,
+    )
+
+    arrow(ax, (centers[2][0], y), (0.25, 0.505), color=ACCENT2, dashed=True)
+    arrow(ax, (centers[3][0], y), (0.75, 0.505), color=DANGER, dashed=True)
+
+    return save(fig, "03-LaTeX转换与安全沙箱.png")
+
+
+# ==========================================================================
+# 图 4：高级训练、导出、配对评测与版本发布
+# ==========================================================================
+def diagram_training_export() -> Path:
+    fig, ax = new_fig(5.4)
+    ax.text(0.5, 0.945, "高级训练、GGUF 导出、同批配对评测与安全发布", ha="center", va="center", color=TEXT, fontsize=15.5, weight="bold")
 
     stages = [
-        ("冻结的快照", "JSONL + 哈希\n加载时强制校验"),
-        ("构造样本", "system+user→assistant\n空答案剔除并计数"),
-        ("训练", "LoRA / QLoRA\n只从答案算 loss"),
-        ("合并 → GGUF", "量化 q4_k_m / q8_0"),
-        ("注册 Ollama", "模板与训练格式一致\n回读校验"),
-        ("固定开发集评测", "配对执行 · 固定种子\n候选 vs 基线"),
-        ("激活 / 回滚", "激活前校验\n沿历史链回退"),
+        ("冻结快照", "SHA-256 校验\n只读 train 集"),
+        ("严格预检", "依赖/基座/4bit\n缺一即拒跑"),
+        ("独立训练", "截断 Prompt 头\n答案补 EOS"),
+        ("合并与量化", "merge_lora\n→ GGUF q4_k_m"),
+        ("注册 Ollama", "模板防字面量\n/api/show 回读"),
+        ("配对评测", "dev / holdout\n同输入固定种子"),
+        ("激活 / 回滚", "校验门槛拦截\n沿历史链回退"),
     ]
     n = len(stages)
-    w = 0.105
-    gap = 0.035
-    x_start = 0.027
-    y = 0.56
-    h = 0.20
+    w, gap = 0.11, 0.03
+    x0, y, h = 0.025, 0.56, 0.21
     centers = []
     for i, (t, s) in enumerate(stages):
-        x = x_start + i * (w + gap)
+        x = x0 + i * (w + gap)
         edge = ACCENT if i in (0, n - 1) else BOX_EDGE
-        centers.append(box(ax, x, y, w, h, t, s, edge=edge, title_size=9.5, sub_size=7.4))
+        centers.append(box(ax, x, y, w, h, t, s, edge=edge, title_size=9.5, sub_size=7.6))
     for a, b in zip(centers, centers[1:], strict=False):
-        arrow(ax, (a[0] + w / 2 + 0.004, y + h / 2), (b[0] - w / 2 - 0.004, y + h / 2),
-              color=ACCENT, style="-|>")
+        arrow(ax, (a[0] + w / 2 + 0.003, y + h / 2), (b[0] - w / 2 - 0.003, y + h / 2), color=ACCENT)
 
-    # GPU 锁横条
-    lock = box(ax, 0.16, 0.34, 0.68, 0.10,
-               "GPU 资源锁：训练 / 导出 / 评测 串行使用同一把锁",
-               "8GB 显存的卡上不会两个任务同时抢显存",
-               edge=WARN, face="#201c14", title_size=11, sub_size=9)
+    box(
+        ax,
+        0.18,
+        0.31,
+        0.64,
+        0.11,
+        "GPU 全局资源锁（resource_locks）：训练 / 合并导出 / 评测串行抢锁",
+        "避免 8GB 消费级显卡同时启动训练与 Ollama 推理导致爆显存；支持心跳续租防过期误抢",
+        edge=WARN,
+        face="#1f1b13",
+        title_size=10.5,
+        sub_size=8.6,
+    )
     for c in centers[2:6]:
-        arrow(ax, (c[0], y - 0.005), (lock[0], 0.44), color=WARN, dashed=True,
-              lx=0.0, ly=0.02, rad=0.0)
+        arrow(ax, (c[0], y), (c[0], 0.425), color=WARN, dashed=True)
 
-    # 三条硬规则
-    rules = [
-        "快照文件哈希对不上 → 直接报错，不训练",
-        "评测固定种子 → 同权重同输入同输出",
-        "候选劣于基线 → 不激活，退出码 5",
+    notes = [
+        "· 禁止拿 train 划分跑评测，所有比率分母必须包含调用失败样本（不允许“删失败凑满分”）",
+        "· 「取消」用进程树强杀防止僵尸进程占卡；「重启」明确按“从头重训”执行而不伪造续训语义",
+        "· 导出失败不篡改原训练的 succeeded 记录，补全 llama.cpp 路径后可直接重新导出",
     ]
-    for i, text in enumerate(rules):
-        ax.text(0.5, 0.21 - i * 0.055, "· " + text, ha="center", va="center",
-                color=MUTED, fontsize=9.8)
+    for idx, line in enumerate(notes):
+        ax.text(0.5, 0.19 - idx * 0.058, line, ha="center", va="center", color=MUTED, fontsize=9.3, parse_math=False)
 
-    ax.text(0.5, 0.02, "开发机上的基座是随机初始化的小模型 —— 链路验证 ≠ 质量结论",
-            ha="center", va="center", color=WARN, fontsize=9.5)
-
-    return save(fig, "03-训练链.png")
-
-
-# ==========================================================================
-# 图 4：设计哲学六原则
-# ==========================================================================
-def diagram_principles():
-    fig, ax = new_fig(4.6)
-    ax.text(0.5, 0.94, "六条设计原则", ha="center", va="center",
-            color=TEXT, fontsize=16, weight="bold")
-
-    items = [
-        ("原件不可变\n一切留痕", "内容哈希 + 版本号\n改过的永远查得到"),
-        ("不把工具的\n功劳算到模型头上", "四种模式分开记\n来源逐条标注"),
-        ("先验证\n再发布", "四层检查给问题清单\n激活前必须过校验"),
-        ("不确定就\n说不确定", "错误信息是真话\n每个比率都带分母"),
-        ("数据是资产\n切分防泄漏", "按源分组 + 内容聚类\n同一篇不许跨划分"),
-        ("人在环里\n机器不越权", "教师提问等人回答\n控制器只走白名单"),
-    ]
-    cols = 3
-    w, h = 0.27, 0.26
-    gx, gy = 0.07, 0.10
-    for i, (t, s) in enumerate(items):
-        r, c = divmod(i, cols)
-        x = 0.04 + c * (w + gx)
-        y = 0.50 - r * (h + gy)
-        edge = ACCENT if i in (0, 2, 3) else BOX_EDGE
-        box(ax, x, y, w, h, t, s, edge=edge, title_size=11.5, sub_size=8.8)
-
-    ax.text(0.5, 0.035,
-            "共同点：每一步都留下可以检查、可以回溯的痕迹 —— 而不是给一个好看的分数",
-            ha="center", va="center", color=MUTED, fontsize=10)
-
-    return save(fig, "04-设计原则.png")
+    return save(fig, "04-训练导出与评测.png")
 
 
 def main() -> int:
-    print("生成架构图：")
+    print("生成最新版架构与流程配图：")
+    if OUT.exists():
+        for stale in OUT.glob("*.png"):
+            stale.unlink()
     diagram_architecture()
-    diagram_pipeline()
-    diagram_training()
-    diagram_principles()
-    print("完成。")
+    diagram_round_loop()
+    diagram_latex_pipeline()
+    diagram_training_export()
+    print("全部完成。")
     return 0
 
 

@@ -6,6 +6,8 @@
 
 ## 1. 整体结构一句话看懂
 
+![Godfather 系统架构全景](img/01-架构全景.png)
+
 Godfather 是一个**单机优先的 FastAPI 本地服务**：
 
 - **数据层**：所有项目、材料、样本、队列和审计日志全存在一个本地 SQLite 文件（默认 `data/godfather.sqlite3`，WAL 模式）；原件、PDF、日志、导出文件放在内容寻址的 `data/artifacts/` 与 `data/exports/`。
@@ -44,6 +46,16 @@ Godfather 是一个**单机优先的 FastAPI 本地服务**：
 
 ### 任务包契约（`TaskPackSpec`）
 
+```mermaid
+stateDiagram-v2
+    [*] --> pending: 注册插件并等待 inject 服务
+    pending --> loading: 上游依赖全部就绪
+    loading --> active: apply(ctx) 注册 EffectScope 完成
+    active --> disposing: 停用 / 热重载 / 上游服务卸载
+    disposing --> disposed: 按逆序执行 ctx.effect 清理回调
+    disposed --> pending: 若仅重载或依赖恢复
+```
+
 所有通用模块（材料解析、训练数据组织、评测打分、Ollama 导出）都只认契约不写死业务：
 
 - `id`、`name`、`input_formats`、`modes`
@@ -55,6 +67,8 @@ Godfather 是一个**单机优先的 FastAPI 本地服务**：
 ---
 
 ## 3. “材料 → 训练 → 审核” 主链路与高级链路
+
+![一键训练轮次闭环](img/02-一键训练轮次流.png)
 
 ```text
   上传材料 ──▶ 「训练」一键轮次 (training.round)
@@ -69,7 +83,91 @@ Godfather 是一个**单机优先的 FastAPI 本地服务**：
 
 ---
 
-## 4. 不可退让的安全与防呆边界
+## 4. API 鉴权、任务队列与实时事件流转
+
+启动服务后可在 <http://127.0.0.1:8760/docs> 查看并调试完整 OpenAPI 接口文档。一次后台请求从鉴权到进度推送的完整流转如下：
+
+```mermaid
+sequenceDiagram
+    participant C as 浏览器 / Agent
+    participant G as _pairing_guard 中间件
+    participant Q as SQLite JobQueue
+    participant W as Worker (内嵌/独立进程)
+    participant E as SSE /api/events
+
+    C->>G: POST /api/projects/{id}/rounds
+    G->>G: 校验回环 Origin 或 --lan 项目令牌
+    G->>Q: 入队 job_id + 幂等键
+    Q-->>C: 立即返回 200 {job_id, status: queued}
+    W->>Q: 抢占租约 lease 并执行任务
+    W->>E: emit_event(stage, done, total, msg)
+    E-->>C: event: progress 实时推送前端
+```
+
+- **本机访问（未开 `--lan`）**：默认只允许本机回环地址（`127.0.0.1` / `localhost` / `::1`）。所有 `/api/*` 请求都会核对浏览器 `Origin` 与 `Sec-Fetch-Site`，防止陌生网页跨站调用你本机上的 Godfather。
+- **局域网访问（`--lan` 或非回环 `--host`）**：
+  - 除 `/api/system/pairing` 与 `/api/system/pairing/redeem` 外，其余 API 必须携带项目级会话令牌（Header `x-godfather-session` 或 `x-godfather-pairing`；静态产物下载 URL 与 SSE 支持 `?session=...`）。
+  - 会话令牌绑定单个项目：访问别的项目资源返回 `403 scope_mismatch`（或对对象查询返回 `404` 避免越权探测）。
+  - 远程设备**无权访问**模型密钥修改（`/api/models-access`）、插件装卸（`/api/plugins`）、本机预算金额、本机目录路径以及 `/docs` 接口文档。
+
+---
+
+## 5. SQLite 数据模型与防泄漏切分规则
+
+Godfather 不使用复杂 ORM：所有结构化元数据存放在本地 SQLite（默认 `data/godfather.sqlite3`，WAL 模式），文件产物存放在内容寻址的 `data/artifacts/`。完整建表语句见 [db.py](../src/godfather/db.py)（当前 `SCHEMA_VERSION = 2`）。
+
+```mermaid
+erDiagram
+    projects ||--o{ source_documents : "导入原件"
+    source_documents ||--o| material_targets : "人工配对 target_tex"
+    source_documents ||--o{ documents : "解析文档"
+    documents ||--o{ document_revisions : "结构块版本"
+    documents ||--o{ generations : "生成轮次"
+    generations ||--o{ validation_reports : "4层校验报告"
+    documents ||--o{ annotations : "修订绑定批注"
+    projects ||--o{ reference_examples : "参考样例"
+    projects ||--o{ policies : "策略规则版本"
+    policies ||--o{ policy_preferences : "明细偏好"
+    projects ||--o{ training_examples : "标准训练样本"
+    projects ||--o{ dataset_snapshots : "不可变快照"
+    dataset_snapshots ||--o{ training_runs : "驱动微调"
+    training_runs ||--o{ evaluation_runs : "配对评测"
+    training_runs ||--o{ model_versions : "导出版本链"
+    projects ||--o{ jobs : "队列任务"
+    jobs ||--o{ job_logs : "运行日志"
+    projects ||--o{ question_cards : "待决策卡"
+    projects ||--o{ provider_calls : "教师调用审计"
+```
+
+### 核心表速览
+
+| 模块 | 核心表 | 作用与关键语义 |
+| --- | --- | --- |
+| **项目与材料** | `projects`、`source_documents`、`material_targets`、`reference_examples`、`artifacts` | 管理任务包配置、软删除原件（`status = 'removed'` 历史快照仍可溯源）、人工 `source_id -> target_tex` 配对、参考样例与内容寻址文件库 |
+| **文档与批注** | `documents`、`document_revisions`、`generations`、`validation_reports`、`annotations` | 按 `block_id` 切块；记录每轮生成与 4 层校验；批注强绑定 `artifact_revision` 与归一化 `bbox`，确认 `source_block_candidates` 后才可触发局部修订 |
+| **规则与样本** | `policies`、`policy_preferences`、`training_examples`、`dataset_snapshots` | 版本化 YAML 策略（同项目仅一个 `active`）；样本记录 `label_origin`（`teacher_generated` / `human_reviewed_teacher` / `rule_synthesized` / `manual_import`）；冻结后不可修改的快照 JSONL + `sha256` 清单 |
+| **训练与运维** | `training_runs`、`evaluation_runs`、`model_versions`、`resource_locks`、`jobs`、`job_logs`、`events`、`provider_calls`、`question_cards`、`pairing_codes`、`pairing_sessions` | 记录超参与指标、带分母的同批配对评测、Ollama 版本链回滚、GPU 心跳锁、幂等队列、带权重 digest 的教师缓存、待决策问题卡与局域网一次性配对会话 |
+
+### 防数据泄漏的并查集切分规则（`src/godfather/datasets.py`）
+
+```mermaid
+flowchart LR
+    E["全部候选/已接纳样本"] --> K1["提取输入正文指纹\n+ source_group_id"]
+    E -->|仅 markdown_to_latex| K2["提取目标全文 .tex 指纹"]
+    K1 --> UF["并查集聚类成簇\n同源/同输入合并"]
+    K2 --> UF
+    UF --> H["sha256(seed :: 簇代表元)\n按比例整簇分配"]
+    H --> T["train\n仅用于微调训练"]
+    H --> D["dev\n开发集对比迭代"]
+    H --> O["holdout\n留出终检 · 禁入提示词/打包"]
+```
+
+- **内容指纹聚类（`_cluster_groups_by_content`）**：把 `source_group_id` 相同、或**输入正文完全一致**的记录用并查集合并成簇；对于 `markdown_to_latex`，**目标全文 `.tex` 完全一致**也会合并；对于 `general_sft`，刻意**不按“答案字符串相同”合并**（避免分类任务里答案同为 `"正面"` 的不同题被误合）。
+- **整簇确定性分桶（`_group_split`）**：对 `sha256(seed :: cluster_rep)` 取值，按比例把整簇划入 `train / dev / holdout`，保证同源材料绝不跨集；且训练器锁定只读 `train` / `dev`，人工离线打包与参考提示同样排除 `holdout`。
+
+---
+
+## 6. 不可退让的安全与防呆边界
 
 1. **LaTeX 编译器隔离**：
    - 全平台强制传 `-no-shell-escape`，前置临时 `texmf.cnf` 写死 `openin_any = p` 与 `openout_any = p`，清掉代理环境变量，仅放行本次编译声明的相对路径素材，并带超时进程树强杀。

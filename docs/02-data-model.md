@@ -1,152 +1,84 @@
-# 数据模型
+# 数据模型与防泄漏切分规则
 
-元数据全部在 SQLite（`data/godfather.sqlite3`），产物在内容寻址文件仓库。
-建表语句见 `src/godfather/db.py` 的 `SCHEMA_SQL`。
+Godfather 不使用复杂 ORM：所有结构化元数据存放在本地 SQLite（默认 `data/godfather.sqlite3`，WAL 模式），文件产物存放在内容寻址的 `data/artifacts/`。完整建表语句见 [db.py](file:///d:/Codes/Antigravity/Codes/GodfatherFramework/src/godfather/db.py)（当前 `SCHEMA_VERSION = 2`）。
 
-## 1. 实体关系
+---
 
+## 1. 一张图看清表之间的关系
+
+```text
+projects ──┬── source_documents ──┬── material_targets (一对一配对 target_tex)
+           │                      └── documents ── document_revisions (blocks + context)
+           │                                          ├── generations ── validation_reports
+           │                                          └── annotations (绑定 artifact + doc_rev + bbox)
+           ├── reference_examples (参考 md / tex / pdf 三元组)
+           ├── policies ── policy_preferences
+           ├── training_examples ── dataset_snapshots (不可变 train/dev/holdout)
+           ├── training_runs ── evaluation_runs / model_versions
+           ├── artifacts (原件 / tex / pdf / log / asset / dataset / round_review)
+           ├── jobs ── job_logs / events (SSE)
+           ├── provider_calls (教师调用缓存、耗时与费用审计)
+           ├── pairing_codes / pairing_sessions (局域网项目级凭证)
+           ├── controller_actions / question_cards (待决策卡)
+           └── resource_locks (全局稀缺资源如 GPU 串行锁)
 ```
-Project ──┬── SourceDocument ──── Document ──── DocumentRevision
-          │         │                 │
-          │         │                 ├── Generation ──── ValidationReport
-          │         │                 │
-          ├── ReferenceExample        ├── Annotation
-          │                           │
-          ├── Policy ──── PolicyPreference
-          │
-          ├── TrainingExample ──── DatasetSnapshot
-          ├── TrainingRun ──── EvaluationRun ──── ModelVersion
-          ├── Artifact（PDF / TeX / log / asset）
-          ├── Job ──── JobLog
-          ├── ProviderCall
-          ├── ControllerAction
-          └── QuestionCard
-```
 
-## 2. 核心表
+---
 
-### projects
-| 字段 | 说明 |
+## 2. 核心表精讲（说人话版）
+
+### 项目与材料配对
+- **`projects`**：存项目名称、`taskpack`（如 `markdown_to_latex`、`general_sft` 或外部插件注册的 ID）、当前激活模型 `active_model`、当前生效策略版本号 `policy_version`。
+- **`source_documents`**：保存上传的**原始输入文件**（带内容哈希 `sha256`、`artifact_id`、`dialect`、`status`）。支持软删除标记 `status = 'removed'`：删掉后不会再被新训练轮次或列表查到，但历史上已冻结的数据集快照依然能追溯。
+- **`material_targets`**：专门记录「某份 Markdown 材料 ↔ 人工配对的标准 `.tex`」的映射（`source_id -> tex_artifact_id`）。一轮训练准备材料时，命中配对表的会直接按 `manual_import` 生成已接纳样本；更换配对 TeX 时，同一 `source_group_id` 下旧的自动/配对样本会被标记为 `superseded`。
+- **`reference_examples`**：存放供教师模型参考的示例三元组（`md_artifact_id` / `tex_artifact_id` / `pdf_artifact_id`）。只作提示参考，绝不放进训练或留出集评测。
+- **`artifacts`**：内容寻址仓库索引，记录 `kind`（`markdown` / `tex` / `pdf` / `log` / `asset` / `dataset` / `reference_*` / `round_review`）、`revision`（`sha256:...`）、真实磁盘路径与扩展 `meta_json`。
+
+### 文档结构、生成与批注
+- **`documents` & `document_revisions`**：
+  - 把 Markdown 解析成按稳定顺序编号的结构块列表 `blocks_json`（如 `block-0001`，含 `kind` / `text` / `level` / `path` / `line_start`..`line_end` / `meta`）及文档上下文 `context_json`。
+  - *真实行为提醒*：在「材料」页重新上传同名文件会创建新的 `source_document` 和 `document`；只有通过批注修订写回（`write_back_revision`）才会让同一文档产生 `revision >= 2`。
+- **`generations` & `validation_reports`**：
+  - 记录每一轮转换的模式（`pandoc_baseline` / `rule_only` / `tool_assisted` / `teacher_direct` / `paired_import`）、使用提供方与模型、输出 `.tex` / `PDF` 产物 ID、`status`（`running` / `succeeded` / `failed`）以及 `stats_json`（含编译日志 `compile.log_artifact_id` 与错误摘要）。
+  - 每一轮生成会固定产生 4 条 `validation_reports`（`engineering` / `content` / `layout` / `preference`）。
+- **`annotations`**：
+  - 每条批注同时绑定了 `artifact_id`、`artifact_revision`、`document_revision`、`page_index` 与归一化坐标 `bbox_json`（`[x, y, w, h]`），防止文档重排或重编译后旧框默默指歪。
+  - `source_block_candidates_json` 存候选源码块列表，`mapping_confidence` 为 `confirmed` 或 `needs_review`；只有确认定位后才能触发教师局部修订。
+
+### 规则、样本与冻结快照
+- **`policies` & `policy_preferences`**：版本化的项目规范（YAML + sha256），同一项目同时只有一个 `active` 版本；保存同版本号不同内容时会自动加后缀，不会静默覆盖历史策略。
+- **`training_examples`**：每条标准化训练样本都会记录 `task_type`、`source_group_id`、`input_payload_json`、`target_payload_json`、`teacher_json`（含教师模型与权重 `digest`）、`policy_version`、`prompt_version`、`label_origin` 与 `status`（`candidate` / `accepted` / `rejected` / `needs_review` / `superseded`）。
+
+`label_origin` 取值约定：
+
+| 取值 | 真正含义 |
 | --- | --- |
-| id / name / taskpack | 项目标识与任务包类型（当前只有 `markdown_to_latex`） |
-| active_model | 当前使用的模型版本指针（发布可回滚，M1 使用） |
-| policy_version | 当前生效的策略版本 |
-| settings_json | 项目级设置（可覆盖预算上限等全局设置） |
+| `teacher_generated` | 教师模型生成并通过质量检查 |
+| `human_reviewed_teacher` | 根据人工批注局部修订并重新编译通过 |
+| `rule_synthesized` | 纯确定性规则产出（工具产物，不能算作教师或模型智能） |
+| `manual_import` | 人工直接导入的标准答案 / 配对 TeX / 已审核 JSONL |
 
-### source_documents / document_revisions
-- `source_documents` 保存**不可变原件**：内容哈希 `sha256`、`revision`、字节数、方言。
-- `document_revisions` 保存每次解析的结构树（`blocks_json`）与全局上下文（`context_json`）。
-- 同一文件被修改 → 新 revision → 只重建受影响的派生产物。
-  **当前实现的真实行为**：再次上传同名文件会**新建一个文档**（新的 source_document），
-  而不是给原文档加 revision —— 目前只有"批注修订写回"会产生同一文档的 revision ≥ 2。
-  要按文件归并，需要引入文件名指纹或内容哈希来复用 source_document（尚未实现）。
+- **`dataset_snapshots`**：冻结后不可更改。保存 `train` / `dev` / `holdout` 的条目统计 `counts_json`、分组归属与哈希校验 `manifest_json`（含 `holdout_excluded_from_prompt = true`），并在磁盘落盘 LF 换行的 JSONL 与 `sha256` 校验和。
 
-### blocks（存于 `document_revisions.blocks_json`）
-```json
-{
-  "block_id": "block-0007",
-  "kind": "heading|paragraph|list|table|code|math|quote|image|html|hr",
-  "text": "…",
-  "level": 2,
-  "path": ["第 2 章 方法", "2.1 数据切分"],
-  "line_start": 42,
-  "line_end": 48,
-  "meta": {"language": "python", "labels": ["eq:1"], "src": "figures/a.png"}
-}
-```
-`block_id` 由内容顺序稳定生成：同样的输入永远得到同样的 ID。
+### 训练、评测、队列与待决策
+- **`training_runs` / `evaluation_runs` / `model_versions` / `resource_locks`**：记录微调参数快照与指标、同批配对评测结果（每项带分母及失败清单）、导出的 Ollama/GGUF 版本链表（含回滚）和带心跳续租的 GPU 串行锁。
+- **`jobs` / `job_logs` / `events`**：后台队列状态机、幂等键唯一索引 `idx_job_idem`、租赁超时接管字段与跨进程可读 SSE 事件表。
+- **`provider_calls`**：按 `(cache_key, project_id, status)` 索引的教师响应缓存与成本审计表（缓存键带模型权重 digest，切换底层权重即失效）。
+- **`question_cards`**：写入需要人看卡拍板的问题（含 `material_review` 转换告警与 `training_review` 教师抽检疑问，以及开启 `wait_on_teacher_questions` 时的交互问答卡）。
+- **`pairing_codes` & `pairing_sessions`**：局域网按项目签发的短期 8 位配对码及兑换后的会话令牌哈希。
 
-### artifacts
-| 字段 | 说明 |
-| --- | --- |
-| kind | `markdown / tex / pdf / log / asset / reference_*` |
-| revision | 内容哈希（`sha256:…`），产物不可变 |
-| meta_json | 例如 PDF 的 `generation_id`、TeX 的块→行号映射 |
+---
 
-### generations
-一次生成轮次：`mode`（四种模式之一）、`provider`、`model`、`policy_version`、
-`tex_artifact_id`、`pdf_artifact_id`、`stats_json`（含四层结论、编译信息、教师调用统计、警告）。
+## 3. 防数据泄漏的切分规则（`src/godfather/datasets.py`）
 
-### validation_reports
-每个生成轮次四条记录（工程 / 内容 / 版面 / 偏好）：
-```json
-{
-  "layer": "content",
-  "verdict": "warn",
-  "counts": {"fail": 0, "warn": 2},
-  "findings": [
-    {"level": "warn", "code": "math_changed",
-     "message": "公式源串未原样出现在 TeX 中（可能是等价改写，需人工确认）"}
-  ]
-}
-```
+为了防止“同一个题稍微改两句，一半进 `train` 另一半进 `dev` 或 `holdout`”，快照构建严格走下面 4 步：
 
-### annotations
-批注绑定**产物 + 修订 + 归一化坐标**：
-
-| 字段 | 说明 |
-| --- | --- |
-| artifact_id / artifact_revision | 圈选时看到的那一份 PDF（重排后不允许静默错位） |
-| page_index / viewport_rotation | 页码与视口旋转 |
-| bbox_json | `[x, y, w, h]`，0–1 归一化坐标 |
-| comment / category / scope | 文字意见、类别、作用范围 |
-| source_block_candidates_json | 候选源块 ID（定位不可靠时为空，需人工确认） |
-| mapping_confidence | `confirmed / needs_review` |
-| label_origin | `human / agent_review`（不把自动评审伪装成人工） |
-
-### policy / policy_preferences
-- `policies`：版本化策略包（YAML 文本 + 哈希 + 状态 `draft/active`）。
-- `policy_preferences`：一条条偏好，含 `scope`（project/document/block/block_kind）、
-  `priority`、`confidence`、`status`、`evidence`、`rule`（机器可判定规则）。
-
-### training_examples
-一条训练样本（字段与设计文档 §4 一致）：
-
-```json
-{
-  "id": "ex-…",
-  "task_type": "markdown_to_latex",
-  "source_group_id": "src-…",
-  "source_revision": "sha256:…",
-  "input_payload": {"mode": "teacher_direct", "markdown": "…", "blocks": []},
-  "target_payload": {"tex": "…"},
-  "teacher": {"provider": "ollama", "model": "qwen3:0.6b", "revision": "unknown"},
-  "policy_version": "policy-002",
-  "prompt_version": "prompt-001",
-  "reference_ids": [],
-  "annotation_ids": ["ann-…"],
-  "label_origin": "human_reviewed_teacher",
-  "validation_report_id": null,
-  "status": "candidate",
-  "split": "train"
-}
-```
-
-`label_origin` 的取值与含义：
-
-| 值 | 含义 |
-| --- | --- |
-| `teacher_generated` | 教师生成并通过检查 |
-| `human_reviewed_teacher` | 人工批注触发的修订，经重新编译验证 |
-| `rule_synthesized` | 确定性规则转换（工具产物，不是模型能力） |
-| `manual_import` | 人工导入的教师结果 |
-
-### dataset_snapshots
-- `counts_json`：train / dev / holdout 数量。
-- `manifest_json`：分组归属、种子、比例、标签来源、策略版本、`holdout_excluded_from_prompt`。
-- 快照冻结后不可修改；同一 seed 下内容哈希可复现。
-
-### jobs / provider_calls / controller_actions / question_cards
-- `jobs`：任务队列（含租约、幂等键、attempt 计数）。
-- `provider_calls`：每次外部调用的审计（用量、费用状态、耗时、错误、缓存键）。
-- `controller_actions`：建议、校验结果与执行结果。
-- `question_cards`：需要用户回答的关键问题。
-
-## 3. 切分规则（实现于 `datasets.py`）
-
-1. 先按 `source_group_id` 分组（同一文档 / 同一原始场景）。
-2. 用 `sha256(seed + group_id)` 把**分组**整体划入 train / dev / holdout。
-3. 之后才切块、生成变体；同组样本绝不跨集合。
-4. 留出集涉及的分组 ID 记入 `manifest.group_assignments`，
-   导出人工任务包时会自动排除（`holdout_excluded_from_prompt = true`）。
-5. 人工任务包同时带 `input_hash`：导入时校验对应关系，输入变了就拒绝导入。
+1. **先做内容指纹聚类（并查集 `_cluster_groups_by_content`）**：
+   - 把 `source_group_id` 相同的样本归在一组；
+   - 如果两条记录**输入正文完全一样**（比如同一篇 Markdown 分别跑过 `rule_only` 和 `teacher_direct`），用并查集合并成同一个簇；
+   - 对于 `markdown_to_latex`，如果**目标全文 `.tex` 完全一样**，也会合并成一个簇；对于 `general_sft`，刻意**不再按“答案字符串相同”合并**（否则文本分类任务里所有回答是 `"正面"` 的不同样本会被错误糊成一团）。
+2. **按簇确定性分桶（`_group_split`）**：对 `sha256(seed :: cluster_rep)` 取值，按归一化后的 `train / dev / holdout` 比例把整簇划入同一集合，保证同簇样本绝不跨集。
+3. **写死用途边界**：
+   - 训练器（`rounds.py` / `training/runner.py`）锁定只能用 `train` 训练、`dev` 跑训练内评估，禁止拿 `holdout` 训模型；
+   - `holdout` 分组会被记录进 `manifest.group_assignments`，在生成手动任务包或筛选教师示例时自动剔除。
+4. **人工任务包一致性校验**：导入离线标注结果时会核对 `input_hash`，如果原输入已变化直接拒绝导入。

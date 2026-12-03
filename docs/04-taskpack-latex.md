@@ -1,103 +1,60 @@
-# 任务包 A：Markdown → LaTeX
+# 任务包详解：Markdown → LaTeX 与 General SFT
 
-## 1. 能力定义（loc 应该学什么）
+Godfather 内置两个开箱即用的 Cordis 任务包。本文用平实语言把它们各自处理什么输入、跑哪些步骤、有哪些常见坑讲清楚。
 
-基础转换交给确定性工具（Pandoc / 规则转换器）建立基线。
-模型重点学习：
+---
 
-- 中文学术文档的约定、语义环境（定理 / 证明 / 例题）；
-- 公式、表格、图片、引用与长文结构的可靠表达；
-- 用户指定的排版风格；
-- 对转换失败或版面缺陷做**受约束的局部修复**。
+## 一、`markdown_to_latex` 任务包
 
-## 2. 两种任务模式（分别存数据、分别评测）
+定位：解决中文与科技类 Markdown 转 LaTeX 时公式乱拆、表格崩溃、`ctex` 字体找不到、编译失败却被当成成功、改一点却把全篇搞乱的问题。
 
-| 模式 | 说明 | 适合 |
+### 1. 四种生成模式（分别记录、各自算账）
+
+| 模式 | 有无大模型 | 做什么 | 什么时候选它 |
+| --- | --- | --- | --- |
+| `rule_only` | 无 | 用内置 Python 规则把分块转成 TeX 并进沙箱编 PDF | 最快验证全链路，也适合作为一键轮次的无配对兜底转换 |
+| `pandoc_baseline` | 无 | 调本机 `pandoc` 转主体正文，再包进受控导言区编译 | 机器装了 `pandoc` 时，用来建立确定性工具对照基线 |
+| `tool_assisted` | 有 | 先让 `pandoc` 转草稿，再让教师按偏好修语义环境和样式 | 节省教师 Token、适合逐步把工具稿改出学术风格 |
+| `teacher_direct` | 有 | 教师直接按结构块从 Markdown 合成 TeX（遇故障可有限回退规则） | 用来生产最贴近最终微调学生模型分布的高质量 SFT 样本 |
+
+- 四种模式都在同一套四层校验和沙箱编译下跑，但**工具完成的活儿绝不算进模型的功劳**，调用数与回退次数都会如实写进 `generations.stats_json`。
+- 同样的输入/模式/模型/模板组合默认按幂等键复用历史任务；需要重跑时前端勾「强制重跑」或调用 API 传 `force: true` 即可生成全新 `job_id`。
+
+### 2. 流水线是怎么把一篇 Markdown 变成 PDF 的？
+
+1. **分块解析（`mdparse.py`）**：按标题、段落、列表、表格、代码块、数学块、图片等切出带稳定 `block_id` 的结构树，并记录上下文与标题路径；批注与分块切分（`chunk_blocks`）都严禁在公式/代码/表格中间劈开。
+2. **内联与表格兼容处理（`assembler.py`）**：
+   - 段落和表格内联按 **行内代码（`` `...` ``）→ 数学公式 → 图片 → 粗体/斜体** 的顺序剥离并还原，避免代码里的 `$HOME` 或 `*` 被当成数学或斜体标记；
+   - 表格单元格内若出现独立显示公式定界符 `$$...$$` 或 `\[...\]`，会自动降级转成 `$\displaystyle ...$`，并把公式里的裸 `&` 转义成 `\&`，避免在 `tabular` / `longtable` / `tabularx` 中报 `Missing $ inserted.`；正文和独立公式块仍按原规则输出。
+3. **受控导言区与 Pandoc 兼容（`templates.py` & `pandoc_base.py`）**：
+   - 内置模板 `preamble_zh_ctex`、`preamble_plain`（英文名 `preamble_en_academic` 自动映射到它）默认加载了 `calc`、`longtable`、`booktabs`、`caption` 等包，支持 Pandoc 比例列宽（`\real{0.3333}`）。
+   - 针对 Pandoc 3.x 给无标题表格输出的 `\def\LTcaptype{none}` 在 TeX Live 2024+ 新版 `longtable.sty` 中会触发 `No counter 'none' defined` 的问题，`pandoc_base.py` 会通过 `kpsewhich longtable.sty` 自动判断宏包版本，在新版环境下将其改为 `\def\LTcaptype{}`，同时完整保留有标题表格的正常编号。
+4. **安全沙箱与失败状态回传（`compiler.py` / `win_sandbox.py` / `pipeline.py`）**：
+   - 全平台恒定 `-no-shell-escape`、前置 `openin_any = p` / `openout_any = p`、仅带白名单相对路径附件；Windows 原生再叠一层 AppContainer + `subst` 虚拟盘符。
+   - **只要编译失败或工程/内容校验判定为 `fail`**，`.tex` 源码和完整编译 `.log` 依然会保留为可读产物（可在工作台或队列直接点开），同时后台任务 `jobs.status` 会准确标为 `failed`，再也不会出现“没编出 PDF 队列还亮绿灯”。
+
+### 3. 四层质量检查
+
+| 层级 | 检查什么 | 常见结果说明 |
 | --- | --- | --- |
-| 直接生成 | 从 Markdown 块生成 TeX 块 | 训练真正的转换模型 |
-| 工具辅助 | Pandoc 先转，模型做语义环境处理 / 样式决策 / 局部修复 | 低预算起步 |
+| **工程层 (`engineering`)** | 退出码、超时、缺引用图片、未定义交叉引用/文献、`! ` 致命报错 | 任一致命问题直接 `fail` |
+| **内容层 (`content`)** | 标题/列表是否丢项、公式源码串是否保留、`\ref` 是否找得到 `\label`、中文是否大面积丢失 | 公式做过等价改写时提示 `warn` 让人抽眼确认；丢段/全英文丢失判 `fail` |
+| **版面层 (`layout`)** | 统计编译日志里的 `Overfull \hbox` / `Underfull` / `Float lost` 信号 | 仅提示警告信号，真实美观与跨页遮挡仍需人在 PDF 预览看 |
+| **偏好层 (`preference`)** | 对照项目 `policy.yaml` 里的 `require_package` / `require_environment` / `forbid_command` | 违背项目硬规则时告警或判不通过 |
 
-本实现对应四个生成模式：`pandoc_baseline`（工具对照）、`rule_only`（规则）、
-`tool_assisted`（工具+教师）、`teacher_direct`（教师直接生成）。
-**工具完成的收益不会被算到模型头上**：四种模式的 `stats.teacher` 分别记录调用数与失败数。
+### 4. 批注、待决策与修订边界
 
-## 3. 教师生产流程（实现映射）
+- 在工作区「批注工作台」中，左边固定对照原稿或配对 TeX，右边支持在 PDF 画框或在生成的 `.tex` 源码里直接划选片段写缺陷描述；保存后会记录在 `annotations` 表中（强绑定产物 `artifact_revision` 与坐标，防止文件重排错位）。
+- 对需要多块联合修订的场景，底层 `/api/annotations/{id}/accept` 接口会强制要求 `source_block_candidates` 处于 `confirmed` 状态，只改定位到的代码块并重编验证后记为 `human_reviewed_teacher`。
+- 若策略开启 `validator_config.wait_on_teacher_questions: true`，教师遇到歧义返回问题时会把任务暂停成可恢复的 `waiting_user`，用户到「待决策」回答后用 `/api/jobs/{id}/resume` 从当前轮次继续。
 
-| 设计文档步骤 | 实现 |
-| --- | --- |
-| 1. 解析结构树，分配稳定 block_id | `taskpacks/latex/mdparse.py` |
-| 2. 归集标题层级、术语、引用标识 | `mdparse.parse_markdown()` 返回的 `context` |
-| 3. 检索少量相关参考，构造长度受控的输入 | `policy.build_teacher_prompt()`（参考检索待实现） |
-| 4. 按结构切块，不在公式/代码/表格中间截断 | `mdparse.chunk_blocks()` |
-| 5. 教师输出片段；组装器管理导言区 | `taskpacks/latex/assembler.py` |
-| 6. 隔离编译，构建 PDF、日志、SyncTeX | `taskpacks/latex/compiler.py` |
-| 7. 结构检查与人工抽查；失败进入有限次局部修复 | `validators.py` + 规则回退重编一次 |
-| 8. 合格输出进入候选训练池；整篇仍需组装后检查 | `pipeline._record_training_example()` |
+---
 
-## 4. 四层质量检查
+## 二、`general_sft` 任务包（通用指令微调）
 
-### 工程层
-编译退出码、超时、缺资源（按文件名匹配）、未定义引用/引文警告、缺文件、标签重复定义。
-**编译成功不代表内容正确**，所以这一层与内容层分开报告。
+当你微调的模型不是做 Markdown 转 LaTeX，而是做 **问答、分类、抽取、摘要、代码生成** 时，新建项目选 `general_sft`：
 
-### 内容层
-标题内容是否保留、列表条目数量、公式源串是否原样出现、缺段/重复段、
-`\ref{}` 是否有对应 `\label`、中文是否整体丢失。
-
-公式按源串比对：允许等价改写，所以只报 `warn`（"可能是等价改写，需人工确认"），
-不会因为字符串不等就判错。
-
-### 版面层
-统计 `Overfull/Underfull \hbox`、`Float lost` 等日志信号；自动检测有限，
-真实版面（图片比例、遮挡、表格裁切）仍需人在预览里看。
-
-### 偏好层
-把策略里的机器可判定规则（`require_package` / `require_environment` / `forbid_command`）
-对照实际导言区与正文检查。审美评价不是客观真值，因此偏好层只报偏好项，不做整体美学打分。
-
-## 5. 批注 → 数据
-
-批注绑定 `artifact_id + artifact_revision + 页码 + 归一化坐标 + 候选源块`。
-
-定位策略：
-1. 优先用源行映射与 `block_id`；
-2. 浏览器端用 PDF.js 文本层把页面文本与源块文本匹配，给出候选源块；
-3. 匹配不可靠时 `mapping_confidence = needs_review`，界面要求用户确认；
-   **不会让视觉模型猜一个位置去覆盖整篇 TeX**。
-
-接受修订后的流程：
-
-```
-用户接受 → 教师按批注重写该块（只改有证据的问题）
-         → 重新组装整篇 → 重新编译 → 重新四层检查
-         → 通过后保存为 SFT 候选（label_origin = human_reviewed_teacher）
-```
-
-- 批注默认只作用于当前范围；多次一致反馈后可以建议升级为文档级规则，
-  不会自动把一次性修正扩散为全局规则（升级动作由控制器提议、用户确认）。
-- 只有原输出与修订输出在同一输入、同一适用偏好下可比较时，才可能构成偏好对
-  （当前版本只记录 `accepted` 状态，不自动生成 DPO 数据）。
-
-## 6. 组装器与行映射
-
-`assemble_document()` 输出 `.tex` 文本与 `line_map`：`block_id → {start, end, kind}`。
-行映射是"源块 ↔ 编译产物"的确定性对应关系，比视觉猜测可靠得多；
-`teacher_direct` 模式下以 chunk 为单位，映射键是 `chunk-00x`。
-
-## 7. 已知限制（如实记录）
-
-- SyncTeX 未解析：页内定位目前靠 PDF.js 文本层匹配，置信度不足时需人工确认。
-- 教师输出可能不合法：已做围栏清理、反引号清理、数学定界符配平、非法 JSON 转义修复；
-  仍失败时回退到规则转换重编一次，并在 `stats.fallback_to_rules` 记录。
-- 表格宽度、图片比例、跨页断行等版面问题不做自动修正，只做检测与提示。
-
-
-### 教师提问与 waiting_user
-
-教师返回的 `questions` 默认只作为警告记录，生成继续。
-如果策略里打开 `validator_config.wait_on_teacher_questions: true`，
-任务会进入可恢复的 `waiting_user`：
-
-- 问题会写进「问题收件箱」（`question_cards`），用户在那里回答；
-- 回答后用 `POST /api/jobs/{id}/resume` 恢复任务，生成从当前轮次继续
-  （复用的还是同一个 generation 行，不会多出一行轮次记录）。
+- **支持两种导入路径**：
+  1. **直接导入已审核样本（推荐已有干净数据时使用）**：通过 `POST /api/projects/{id}/datasets/labeled` 上传每行一个 JSON 对象的 UTF-8 JSONL（严格要求非空 `instruction` 与 `output`，可选 `input` / `system` / `source_group_id`），逐行 Pydantic 校验并按内容指纹去重后直接标为 `accepted`。
+  2. **常规材料页导入（需要加工或混合格式时）**：导入 `.jsonl` / `.json` / `.csv` / `.tsv` / `.md` / `.txt`，`parse_sft_source_items` 会自动识别常见的 `messages`、`instruction/input/output`、`prompt/response`、`question/answer` 或分隔符文本，在「训练」页点击试跑/正式训练或按 `rule_only` / `tool_assisted` / `teacher_direct` 跑生成入库。
+- **专用评测指标**：除了非空率之外，还会计算参考文本字符相似度（`mean_similarity`）与参考为 `{...}` / `[...]` 时的 JSON 格式合法率。

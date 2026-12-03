@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Request
+from fastapi import APIRouter, Body, Depends, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
@@ -21,6 +21,15 @@ router = APIRouter(tags=["pipeline"])
 
 class GenerationCreate(BaseModel):
     document_id: str
+    mode: str = "pandoc_baseline"
+    provider: str = ""
+    model: str = ""
+    template_name: str = "preamble_zh_ctex"
+    force: bool = False
+
+
+class GenerationBatch(BaseModel):
+    document_ids: list[str] = Field(min_length=1, max_length=200)
     mode: str = "pandoc_baseline"
     provider: str = ""
     model: str = ""
@@ -102,6 +111,8 @@ def create_generation(project_id: str, payload: GenerationCreate, ctx: AppContex
         raise HTTPException(status_code=404, detail="文档不存在")
     if document["project_id"] != project_id:
         raise HTTPException(status_code=404, detail="文档不存在")
+    if ctx.db.scalar("SELECT 1 FROM source_documents WHERE id=? AND status='removed'", (document.get("source_document_id"),)):
+        raise HTTPException(status_code=404, detail="材料已移除")
     document_revision = (
         ctx.db.scalar(
             "SELECT MAX(revision) AS r FROM document_revisions WHERE document_id = ?",
@@ -142,6 +153,17 @@ def create_generation(project_id: str, payload: GenerationCreate, ctx: AppContex
         "provider": effective_provider,
         "reused": bool(job.get("reused")),
     }
+
+
+@router.post("/api/projects/{project_id}/generations/batch")
+def create_generation_batch(project_id: str, payload: GenerationBatch, ctx: AppContext = Depends(get_ctx)) -> dict:
+    options = payload.model_dump(exclude={"document_ids"})
+    with ctx.db.transaction():
+        jobs = [
+            {"document_id": document_id, **create_generation(project_id, GenerationCreate(document_id=document_id, **options), ctx)}
+            for document_id in dict.fromkeys(payload.document_ids)
+        ]
+    return {"jobs": jobs}
 
 
 @router.get("/api/projects/{project_id}/generations")
@@ -187,6 +209,39 @@ def get_generation(
         report["details"] = json.loads(report.pop("details_json") or "{}")
     generation["validation_reports"] = reports
     return generation
+
+
+@router.get("/api/generations/{generation_id}/review")
+def get_generation_review(generation_id: str, request: Request, ctx: AppContext = Depends(get_ctx)) -> dict:
+    row = ctx.db.query_one(
+        "SELECT g.id, g.project_id, g.document_id, d.title, s.artifact_id AS source_artifact_id, "
+        "t.tex_artifact_id AS reference_artifact_id, g.tex_artifact_id, g.pdf_artifact_id, "
+        "COALESCE(pdf.revision, tex.revision) AS artifact_revision, tex.revision AS tex_revision, "
+        "pdf.revision AS pdf_revision FROM generations g JOIN documents d ON d.id=g.document_id "
+        "LEFT JOIN source_documents s ON s.id=d.source_document_id "
+        "LEFT JOIN material_targets t ON t.source_id=s.id "
+        "LEFT JOIN artifacts pdf ON pdf.id=g.pdf_artifact_id "
+        "LEFT JOIN artifacts tex ON tex.id=g.tex_artifact_id WHERE g.id=?",
+        (generation_id,),
+    )
+    if not row:
+        raise HTTPException(404, "产物不存在")
+    return _require_owned(request, row, "产物")
+
+
+@router.get("/api/projects/{project_id}/review-items")
+def list_review_items(project_id: str, ctx: AppContext = Depends(get_ctx)) -> list[dict]:
+    if not ctx.project(project_id):
+        raise HTTPException(404, "项目不存在")
+    return ctx.db.query_all(
+        "SELECT g.id, g.document_id, d.title, s.filename, g.status, g.created_at, "
+        "g.tex_artifact_id, g.pdf_artifact_id FROM generations g JOIN documents d ON d.id=g.document_id "
+        "LEFT JOIN source_documents s ON s.id=d.source_document_id WHERE g.project_id=? "
+        "AND g.mode!='paired_import' AND COALESCE(s.status,'parsed')!='removed' "
+        "AND (NULLIF(g.tex_artifact_id,'') IS NOT NULL OR NULLIF(g.pdf_artifact_id,'') IS NOT NULL) "
+        "ORDER BY g.created_at DESC, g.rowid DESC LIMIT 100",
+        (project_id,),
+    )
 
 
 # --------------------------------------------------------------------------
@@ -511,6 +566,32 @@ def list_examples(project_id: str, ctx: AppContext = Depends(get_ctx)) -> list[d
     return rows
 
 
+class LabeledImportResult(BaseModel):
+    added: int
+    duplicates: int
+    artifact_id: str
+
+
+@router.post("/api/projects/{project_id}/datasets/labeled", response_model=LabeledImportResult)
+def import_labeled_dataset(project_id: str, file: UploadFile = File(...), ctx: AppContext = Depends(get_ctx)) -> dict:
+    """导入已审核的 JSONL 样本，每行包含 instruction、output，可加 source_group_id。"""
+    from ..taskpacks.general_sft.pipeline import import_labeled_jsonl
+
+    project = ctx.project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="项目不存在")
+    if project.get("taskpack") != "general_sft":
+        raise HTTPException(status_code=422, detail="已审核 JSONL 导入需要通用微调项目")
+    limit = ctx.settings.storage.max_upload_bytes
+    data = file.file.read(limit + 1)
+    if len(data) > limit:
+        raise HTTPException(status_code=413, detail=f"文件超过上传上限（{limit} 字节）")
+    try:
+        return import_labeled_jsonl(ctx, project_id, data, file.filename or "dataset.jsonl")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
 @router.patch("/api/examples/{example_id}")
 def update_example(
     example_id: str,
@@ -763,6 +844,13 @@ def answer_question(
     if not card:
         raise HTTPException(status_code=404, detail="问题卡不存在")
     _require_owned(request, card, "问题卡")
+    context = json.loads(card.get("context_json") or "{}")
+    if context.get("kind") in {"training_review", "material_review"}:
+        comment = payload.get("answer")
+        if not isinstance(comment, str) or not comment.strip() or len(comment) > 6000:
+            raise HTTPException(status_code=422, detail="请输入不超过 6000 字的处理意见")
+        if payload.get("decision", "defect") not in {"defect", "ok"}:
+            raise HTTPException(status_code=422, detail="未知处理方式")
     ctx.db.update(
         "question_cards",
         question_id,

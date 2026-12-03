@@ -394,6 +394,13 @@ def test_cors_preflight_is_allowed_through(client, ctx):
     assert response.status_code < 400
 
 
+def test_browser_origin_is_checked_for_local_api(client):
+    assert client.get("/api/projects", headers={"Origin": "http://testserver"}).status_code == 200
+    denied = client.get("/api/projects", headers={"Origin": "https://example.org"})
+    assert denied.status_code == 403
+    assert denied.json()["code"] == "cross_origin"
+
+
 def test_redeem_is_rate_limited(client, ctx):
     """连续输错配对码会被限速（避免把兑换接口当爆破器）。"""
     import godfather.api.projects as projects_api

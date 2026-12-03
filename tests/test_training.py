@@ -123,8 +123,11 @@ def test_dataset_info_registers_splits(ctx, project, tmp_path):
     snapshot = make_snapshot(ctx, project, count=4)
     prepared = prepare_dataset(ctx.db, snapshot.id, tmp_path)
     info = json.loads((prepared.directory / "dataset_info.json").read_text(encoding="utf-8"))
-    assert "train" in info["identity"]
-    assert "dev" in info["identity"]
+    for split in ("train", "dev"):
+        definition = info[f"godfather_{split}"]
+        assert definition["file_name"] == f"{split}.jsonl"
+        assert definition["formatting"] == "sharegpt"
+        assert definition["columns"] == {"messages": "messages"}
 
 
 # --------------------------------------------------------------------------
@@ -168,15 +171,19 @@ def test_local_backend_parses_step_lines():
     assert fatal["level"] == "error"
 
 
-def test_llamafactory_backend_writes_yaml(ctx, tmp_path):
+def test_llamafactory_backend_writes_yaml(ctx, tmp_path, monkeypatch):
     backend = backend_registry.LlamaFactoryBackend()
+    monkeypatch.setattr(backend, "_executable", lambda: "llamafactory-cli")
     config = TrainingConfig(base_model=str(tmp_path), dataset_snapshot_id="snap", use_lora=True)
-    backend.write_backend_config(
-        config, tmp_path / "lf.yaml", tmp_path / "ds", tmp_path / "out"
+    command = backend.build_command(
+        config, config_path=tmp_path / "lf.json", dataset_dir=tmp_path / "ds", output_dir=tmp_path / "out"
     )
+    assert command == ["llamafactory-cli", "train", str(tmp_path / "lf.yaml")]
     text = (tmp_path / "lf.yaml").read_text(encoding="utf-8")
     assert "stage: sft" in text
     assert "lora_rank" in text
+    assert "dataset: godfather_train" in text
+    assert str(tmp_path / "out" / "adapter") in text
 
 
 # --------------------------------------------------------------------------

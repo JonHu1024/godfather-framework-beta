@@ -87,6 +87,43 @@ def test_training_run_fails_honestly_without_dependencies(client, project, ctx):
     assert runs[0]["status"] == "failed"
 
 
+def test_labeled_import_validates_entire_file_and_is_safe_to_retry(client):
+    project_id = client.post("/api/projects", json={"name": "问答", "taskpack": "general_sft"}).json()["id"]
+    path = f"/api/projects/{project_id}/datasets/labeled"
+    row = b'{"instruction":"Question", "output":"Answer", "source_group_id":"doc-1"}'
+    rejected = client.post(path, files={"file": ("labeled.jsonl", row + b'\n{"instruction":"Missing answer"}')})
+    assert rejected.status_code == 422
+    assert "第 2 行" in rejected.json()["detail"]
+    assert client.get(f"/api/projects/{project_id}/examples").json() == []
+
+    for added, duplicates in ((1, 0), (0, 1)):
+        response = client.post(path, files={"file": ("labeled.jsonl", row)})
+        assert response.status_code == 200
+        assert response.json()["added"] == added
+        assert response.json()["duplicates"] == duplicates
+    examples = client.get(f"/api/projects/{project_id}/examples").json()
+    assert [(example["status"], example["source_group_id"]) for example in examples] == [("accepted", "doc-1")]
+    same_label = b'{"instruction":"Different question", "output":"Answer", "source_group_id":"doc-2"}'
+    assert client.post(path, files={"file": ("labeled.jsonl", same_label)}).status_code == 200
+    preview = client.post(f"/api/projects/{project_id}/datasets/snapshots/preview", json={}).json()
+    assert preview["cluster_count"] == 2
+
+
+def test_training_preflight_is_read_only_and_holdout_is_reserved(client, project, ctx, tmp_path):
+    snapshot = make_snapshot(ctx, project, count=6)
+    payload = {"dataset_snapshot_id": snapshot.id, "base_model": str(tmp_path / "missing")}
+    response = client.post(f"/api/training/preflight?project_id={project}", json=payload)
+    assert response.status_code == 200
+    result = response.json()
+    assert result["ready"] is False
+    assert any(check["code"] == "base_model" and not check["ok"] for check in result["checks"])
+    assert client.get(f"/api/training/runs?project_id={project}").json() == []
+
+    for settings in ({"train_split": "holdout"}, {"eval_split": "holdout"}):
+        response = client.post(f"/api/training/runs?project_id={project}", json={**payload, **settings})
+        assert response.status_code == 422
+
+
 def test_cancel_training_run(client, project, ctx):
     snapshot = make_snapshot(ctx, project, count=4)
     response = client.post(

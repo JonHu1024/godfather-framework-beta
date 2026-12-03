@@ -177,7 +177,8 @@ class ArtifactStore:
     def list_by_project(self, project_id: str, kind: str | None = None) -> list[dict]:
         if kind:
             return self.db.query_all(
-                "SELECT * FROM artifacts WHERE project_id = ? AND kind = ? ORDER BY created_at DESC",
+                "SELECT * FROM artifacts WHERE project_id = ? AND kind = ? "
+                "AND (kind != 'asset' OR COALESCE(json_extract(meta_json,'$.removed'),0)=0) ORDER BY created_at DESC",
                 (project_id, kind),
             )
         return self.db.query_all(

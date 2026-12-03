@@ -1,0 +1,118 @@
+"""工作区的材料到训练入口。"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Literal
+
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, Field
+
+from ..context import AppContext
+from ..training.base import TrainingConfig
+from ..util import new_id
+from .deps import get_ctx
+
+router = APIRouter(prefix="/api/projects/{project_id}/rounds", tags=["rounds"])
+
+
+class RoundCreate(BaseModel):
+    base_model: str = Field(min_length=1)
+    mode: Literal["smoke", "train"] = "train"
+    device: Literal["auto", "cpu", "cuda"] = "auto"
+    load_in_4bit: bool = True
+    review: bool = True
+    max_seq_length: int = Field(default=2048, ge=128, le=32768)
+
+
+@router.post("")
+def start_round(project_id: str, payload: RoundCreate, ctx: AppContext = Depends(get_ctx)) -> dict:
+    project = ctx.project(project_id)
+    if not project:
+        raise HTTPException(404, "项目不存在")
+    spec = ctx.taskpacks.get_optional(project["taskpack"])
+    if not spec or not callable(spec.run_generation):
+        raise HTTPException(422, "当前项目不支持从材料开始训练")
+    base = Path(payload.base_model.strip()).resolve()
+    if not (base / "config.json").is_file() or not any(base.glob("*.safetensors")):
+        raise HTTPException(422, "基座目录应包含 config.json 和 safetensors 权重")
+    if payload.load_in_4bit and payload.device == "cpu":
+        raise HTTPException(422, "CPU 训练需要关闭 4bit")
+    config = TrainingConfig(
+        base_model=str(base), device=payload.device, load_in_4bit=payload.load_in_4bit,
+        max_seq_length=payload.max_seq_length,
+        max_steps=3 if payload.mode == "smoke" else -1,
+        gradient_accumulation_steps=1 if payload.mode == "smoke" else 16,
+        max_train_samples=8 if payload.mode == "smoke" else -1,
+        logging_steps=1 if payload.mode == "smoke" else 5,
+        extra={"review_samples": 5 if payload.review else 0},
+    )
+    with ctx.db.transaction():
+        if ctx.db.scalar(
+            "SELECT 1 FROM jobs WHERE project_id=? AND type='training.round' "
+            "AND status IN ('queued','running','paused_budget','paused_resource','waiting_user')", (project_id,)
+        ):
+            raise HTTPException(409, "这个项目已有一轮训练，请等待完成或取消")
+        run_id = new_id("run")
+        job = ctx.queue.submit(
+            "training.round", {
+                "project_id": project_id, "run_id": run_id, "config": config.to_dict(),
+                "provider": ctx.settings.providers.default_teacher_provider, "review": payload.review, "mode": payload.mode,
+            }, project_id=project_id, max_attempts=1,
+        )
+    return {"job_id": job["id"], "run_id": run_id, "status": job["status"]}
+
+
+@router.get("")
+def list_rounds(project_id: str, ctx: AppContext = Depends(get_ctx)) -> list[dict]:
+    rows = ctx.db.query_all(
+        "SELECT id, type, status, stage, progress_done, progress_total, error, created_at, result_json, "
+        "json_extract(payload_json,'$.run_id') AS run_id, json_extract(payload_json,'$.mode') AS mode, "
+        "json_extract(payload_json,'$.config.base_model') AS base_model FROM jobs "
+        "WHERE project_id=? AND type IN ('training.round','training.feedback') ORDER BY created_at DESC, rowid DESC LIMIT 12",
+        (project_id,),
+    )
+    for row in rows:
+        row["result"] = json.loads(row.pop("result_json") or "{}")
+    return rows
+
+
+@router.post("/{run_id}/feedback")
+def retry_feedback(project_id: str, run_id: str, ctx: AppContext = Depends(get_ctx)) -> dict:
+    with ctx.db.transaction():
+        stored = ctx.db.query_one(
+            "SELECT checkpoint_path FROM training_runs WHERE project_id=? AND id=? AND status='succeeded'",
+            (project_id, run_id),
+        )
+        if not stored or not (Path(stored["checkpoint_path"]) / "review_predictions.jsonl").is_file():
+            raise HTTPException(404, "没有可审核的训练结果")
+        if ctx.db.scalar(
+            "SELECT 1 FROM jobs WHERE project_id=? AND type IN ('training.feedback','training.round') "
+            "AND json_extract(payload_json,'$.run_id')=? AND status IN ('queued','running')", (project_id, run_id),
+        ):
+            raise HTTPException(409, "审核已在执行")
+        job = ctx.queue.submit(
+            "training.feedback", {"project_id": project_id, "run_id": run_id,
+                                  "provider": ctx.settings.providers.default_teacher_provider},
+            project_id=project_id, max_attempts=1,
+        )
+    return {"job_id": job["id"], "status": job["status"]}
+
+
+@router.post("/{job_id}/cancel")
+def cancel_round(project_id: str, job_id: str, ctx: AppContext = Depends(get_ctx)) -> dict:
+    from .training import cancel_run
+
+    job = ctx.queue.get(job_id)
+    if not job or job["project_id"] != project_id or job["type"] not in {"training.round", "training.feedback"}:
+        raise HTTPException(404, "训练任务不存在")
+    run_id = json.loads(job["payload_json"])["run_id"]
+    run = ctx.db.query_one("SELECT status FROM training_runs WHERE id=?", (run_id,))
+    if run and run["status"] in {"queued", "running", "paused"}:
+        cancel_run(run_id, ctx)
+        cancelled = True
+    else:
+        cancelled = ctx.queue.cancel(job_id)
+    if not cancelled:
+        raise HTTPException(409, "训练任务已结束")
+    return {"cancelled": job_id}

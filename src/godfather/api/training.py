@@ -12,7 +12,8 @@ from ..training import backends as backend_registry
 from ..training import evaluate as evaluation_service
 from ..training import models as model_registry
 from ..training import resources as resource_service
-from ..training.base import TrainingConfig
+from ..training.base import PreflightCheck, TrainingBackend, TrainingConfig
+from ..training.datasets import load_snapshot_examples
 from ..util import now_iso
 from .deps import get_ctx
 
@@ -61,11 +62,17 @@ class RunCreate(BaseModel):
     save_steps: int = Field(default=100, ge=1, le=10000)
     seed: int = 42
     gradient_checkpointing: bool = True
-    train_split: Literal["train", "dev", "holdout"] = "train"
-    eval_split: Literal["train", "dev", "holdout"] = "dev"
+    train_split: Literal["train"] = "train"
+    eval_split: Literal["dev"] = "dev"
     max_train_samples: int = -1
     max_eval_samples: int = Field(default=32, ge=0, le=10000)
     notes: str = ""
+
+
+class RunPreflight(BaseModel):
+    ready: bool
+    counts: dict[str, int]
+    checks: list[PreflightCheck]
 
 
 class ExportCreate(BaseModel):
@@ -132,24 +139,52 @@ def resources_state(ctx: AppContext = Depends(get_ctx)) -> dict:
     return resource_service.gpu_state(ctx.db, ctx.settings.providers.ollama.base_url)
 
 
-@router.post("/runs")
-def create_run(project_id: str, payload: RunCreate, ctx: AppContext = Depends(get_ctx)) -> dict:
+def _check_run_request(project_id: str, payload: RunCreate, ctx: AppContext) -> TrainingBackend:
     if not ctx.project(project_id):
         raise HTTPException(status_code=404, detail="项目不存在")
     snapshot = ctx.db.query_one(
-        "SELECT * FROM dataset_snapshots WHERE id = ?", (payload.dataset_snapshot_id,)
+        "SELECT id FROM dataset_snapshots WHERE id = ? AND project_id = ?",
+        (payload.dataset_snapshot_id, project_id),
     )
     if not snapshot:
         raise HTTPException(status_code=404, detail="数据快照不存在")
-    # 快照必须属于本项目：否则可以用 A 项目的会话拿 B 的数据快照开训
-    # （训练行挂在 A 名下，数据却是 B 的）
-    if snapshot.get("project_id") != project_id:
-        raise HTTPException(status_code=404, detail="数据快照不存在")
     try:
-        backend_registry.get_backend(payload.backend)
+        return backend_registry.get_backend(payload.backend)
     except KeyError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+
+@router.post("/preflight", response_model=RunPreflight)
+def preflight_run(project_id: str, payload: RunCreate, ctx: AppContext = Depends(get_ctx)) -> RunPreflight:
+    """提交前检查环境与冻结数据，返回可供界面和 Agent 使用的检查项。"""
+    backend = _check_run_request(project_id, payload, ctx)
+    counts = dict.fromkeys(("train", "dev", "holdout"), 0)
+    checks = []
+    try:
+        examples = load_snapshot_examples(ctx.db, payload.dataset_snapshot_id)
+        for example in examples:
+            split = example.get("split")
+            if split in counts:
+                counts[split] += 1
+    except (ValueError, OSError) as exc:
+        checks.append(PreflightCheck("冻结快照", False, str(exc), code="snapshot"))
+    else:
+        checks.append(PreflightCheck(
+            "训练集", counts["train"] > 0, f'训练样本 {counts["train"]} 条。空训练集需要重新冻结快照。',
+            code="train_data",
+        ))
+        checks.append(PreflightCheck(
+            "评测数据", counts["dev"] > 0 and counts["holdout"] > 0,
+            f'开发集 {counts["dev"]} 条，留出集 {counts["holdout"]} 条。正式训练前请确认两个集合都有代表性样本。',
+            fatal=False, code="evaluation_data",
+        ))
+    checks.extend(backend.preflight(_config_from_payload(payload)))
+    return RunPreflight(ready=all(check.ok or not check.fatal for check in checks), counts=counts, checks=checks)
+
+
+@router.post("/runs")
+def create_run(project_id: str, payload: RunCreate, ctx: AppContext = Depends(get_ctx)) -> dict:
+    _check_run_request(project_id, payload, ctx)
     from ..training.runner import start_run
 
     config = _config_from_payload(payload)
@@ -215,15 +250,15 @@ def cancel_run(run_id: str, ctx: AppContext = Depends(get_ctx)) -> dict:
             detail=f"训练运行已结束（状态 {run['status']}），不能取消",
         )
 
-    killed = cancel_process(run_id)
     # L9: 用 json_extract 精确匹配，别用 LIKE —— run_id 含 % 或 _ 时会匹配到别的任务
     job = ctx.db.query_one(
-        "SELECT id FROM jobs WHERE type = 'training.run' "
+        "SELECT id FROM jobs WHERE type IN ('training.run','training.round') "
         "AND json_extract(payload_json, '$.run_id') = ? ORDER BY created_at DESC LIMIT 1",
         (run_id,),
     )
     if job:
         ctx.queue.cancel(job["id"])
+    killed = cancel_process(run_id)
     ctx.db.update(
         "training_runs",
         run_id,

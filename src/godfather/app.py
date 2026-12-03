@@ -14,7 +14,18 @@ from .context import AppContext
 from .pairing import PairingManager
 from .settings import Settings, load_settings
 
-WEB_DIR = Path(__file__).resolve().parent.parent.parent / "web"
+PACKAGE_DIR = Path(__file__).resolve().parent
+WEB_DIR = PACKAGE_DIR / "web"
+if not WEB_DIR.is_dir():
+    WEB_DIR = PACKAGE_DIR.parent.parent / "web"
+
+
+class WorkbenchFiles(StaticFiles):
+    async def get_response(self, path, scope):
+        response = await super().get_response(path, scope)
+        if not path.startswith("vendor/"):
+            response.headers["Cache-Control"] = "no-cache"
+        return response
 
 
 def _is_loopback(request: Request) -> bool:
@@ -28,6 +39,7 @@ def _is_loopback(request: Request) -> bool:
 
 def register_job_handlers(ctx: AppContext) -> None:
     from .cordis.builtins import mount_builtin_plugins
+    from .training.rounds import execute_round, review_predictions
 
     mount_builtin_plugins(ctx)
 
@@ -80,6 +92,10 @@ def register_job_handlers(ctx: AppContext) -> None:
     ctx.queue.register("training.run", _handle_training)
     ctx.queue.register("training.export", _handle_export)
     ctx.queue.register("training.evaluate", _handle_evaluation)
+    ctx.queue.register("training.round", lambda job: execute_round(ctx, job))
+    ctx.queue.register("training.feedback", lambda job: review_predictions(
+        ctx, job, job.payload["run_id"], job.payload["provider"],
+    ))
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -128,9 +144,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         项目级访问控制：会话令牌绑定一个项目，
         访问别的项目的资源一律 403（scope_mismatch）。
         """
+        path = request.url.path
+        host_request = _is_loopback(request) and path.startswith("/api")
+        if host_request:
+            origin = request.headers.get("origin")
+            same_origin = f"{request.url.scheme}://{request.url.netloc}"
+            if (origin and origin != same_origin) or request.headers.get("sec-fetch-site") == "cross-site":
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": "请从 Godfather 工作台或本机 API 客户端访问", "code": "cross_origin"},
+                )
+            if not pairing.enabled and request.url.hostname not in {"127.0.0.1", "::1", "localhost", "testserver"}:
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": "请使用本机回环地址打开 Godfather", "code": "invalid_host"},
+                )
         if not pairing.enabled:
             return await call_next(request)
-        path = request.url.path
         if path in PAIRING_EXEMPT:
             return await call_next(request)
         if not path.startswith("/api"):
@@ -250,7 +280,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(api_router)
 
     if WEB_DIR.exists():
-        app.mount("/", StaticFiles(directory=str(WEB_DIR), html=True), name="web")
+        app.mount("/", WorkbenchFiles(directory=str(WEB_DIR), html=True), name="web")
 
     return app
 

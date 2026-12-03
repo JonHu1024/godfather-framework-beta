@@ -28,7 +28,6 @@ const DEVICE_OPTIONS = [
 const SPLIT_OPTIONS = [
   ["dev", "dev（开发集）"],
   ["holdout", "holdout（留出集）"],
-  ["train", "train（训练集）"],
 ];
 
 const QUANT_FALLBACK = ["q4_k_m", "q4_0", "q5_k_m", "q8_0", "f16"];
@@ -283,7 +282,7 @@ function buildResourceCard(resources) {
 /* 新建训练运行表单                                                    */
 /* ------------------------------------------------------------------ */
 
-function buildRunForm({ snapshots, backends, quantMethods }) {
+function buildRunForm({ snapshots, backends }) {
   const snapshotSelect = h(
     "select",
     {},
@@ -306,7 +305,7 @@ function buildRunForm({ snapshots, backends, quantMethods }) {
     clear(snapshotNote);
     const snapshot = snapshots.find((item) => item.id === snapshotSelect.value);
     if (!snapshot) {
-      snapshotNote.append("先在「数据集版本」冻结一个快照。");
+      snapshotNote.append("先在「样本与快照」冻结一份训练数据。");
       return;
     }
     const warnings = snapshot.manifest?.warnings || [];
@@ -333,16 +332,15 @@ function buildRunForm({ snapshots, backends, quantMethods }) {
             "option",
             {
               value: backend.name,
-              disabled: !backend.available,
-              // 全部不可用时选中第一项，避免下拉框显示成空白
-              selected: !backend.available && !availableBackends.length && index === 0,
+              disabled: !backend.available && backend.name !== "local",
+              selected: backend.name === "local" || (!availableBackends.length && index === 0),
             },
             backend.available ? backend.name : `${backend.name}（不可用）`
           )
         )
       : [h("option", { value: "" }, "（没有可用后端）")]
   );
-  // 全部后端都不可用时，浏览器不会选中任何项；仍然提交给后端，由预检如实报失败原因
+  // 保留本地后端作为默认项，预检会列出缺少的具体依赖。
   const backendName = () => backendSelect.value || backends[0]?.name || "local";
 
   const deviceSelect = h(
@@ -370,18 +368,21 @@ function buildRunForm({ snapshots, backends, quantMethods }) {
   const seedInput = h("input", { type: "number", value: "42" });
   const notesInput = h("input", { type: "text", placeholder: "备注（可留空）" });
 
-  const submitButton = h("button", { class: "btn primary" }, "提交训练");
-  if (!snapshots.length) {
-    submitButton.disabled = true;
-  }
+  const preflightButton = h("button", { type: "button", class: "btn" }, "检查配置");
+  const smokeButton = h("button", { type: "button", class: "btn primary" }, "试跑 3 步");
+  const submitButton = h("button", { type: "button", class: "btn" }, "开始正式训练");
+  const results = h("div", { class: "stack", role: "status" });
+  const buttons = [preflightButton, smokeButton, submitButton];
+  for (const button of buttons) button.disabled = !snapshots.length;
 
-  submitButton.onclick = async () => {
-    if (!snapshotSelect.value) {
-      toast("请先在「数据集版本」冻结一个数据快照", "error");
+  async function submit(mode) {
+    if (!snapshotSelect.value || !baseModelInput.value.trim()) {
+      clear(results).append(h("p", { class: "notice warn" }, "请先选择训练快照并填写基座模型目录。"));
       return;
     }
-    if (!baseModelInput.value.trim()) {
-      toast("请填写基座模型的本地目录", "error");
+    const backend = backendName();
+    if (mode === "smoke" && backend !== "local") {
+      clear(results).append(h("p", { class: "notice warn" }, "三步试跑适用于本地训练后端。"));
       return;
     }
     const payload = {
@@ -390,7 +391,7 @@ function buildRunForm({ snapshots, backends, quantMethods }) {
       base_revision: baseRevisionInput.value.trim(),
       tokenizer_revision: tokenizerRevisionInput.value.trim(),
       chat_template: chatTemplateInput.value.trim(),
-      backend: backendName(),
+      backend,
       device: deviceSelect.value,
       use_lora: useLoraInput.checked,
       load_in_4bit: loadIn4bitInput.checked,
@@ -402,93 +403,82 @@ function buildRunForm({ snapshots, backends, quantMethods }) {
       gradient_accumulation_steps: numOr(accumStepsInput, 16),
       learning_rate: numOr(learningRateInput, 0.0002),
       num_train_epochs: numOr(epochsInput, 3),
-      warmup_ratio: 0.05,
-      max_steps: -1,
-      logging_steps: 5,
-      save_steps: 100,
       seed: numOr(seedInput, 42),
-      gradient_checkpointing: true,
-      train_split: "train",
-      eval_split: "dev",
-      max_train_samples: -1,
-      max_eval_samples: 32,
       notes: notesInput.value.trim(),
     };
-    submitButton.disabled = true;
-    try {
-      const result = await api.post(`/api/training/runs?project_id=${currentProjectId}`, payload);
-      toast(`训练任务已入队：${result.run_id}`, "ok");
-      await reload();
-    } catch (error) {
-      showError(error);
-      submitButton.disabled = false;
+    if (mode === "smoke") {
+      Object.assign(payload, {
+        max_steps: 3,
+        max_train_samples: 8,
+        gradient_accumulation_steps: 1,
+        logging_steps: 1,
+        notes: ["三步试跑", payload.notes].filter(Boolean).join(" · "),
+      });
     }
-  };
+    const projectId = currentProjectId;
+    for (const button of buttons) button.disabled = true;
+    clear(results).append(h("p", {}, "正在检查训练配置…"));
+    try {
+      const preflight = await api.preflightTrainingRun(projectId, payload);
+      clear(results).append(
+        h("p", { class: preflight.ready ? "notice" : "notice danger" },
+          preflight.ready ? "配置检查通过" : "请先处理以下问题"),
+        h("ul", {},
+          preflight.checks.filter((check) => !check.ok).map((check) =>
+            h("li", {}, `${check.name} · ${check.detail}`)))
+      );
+      if (!preflight.ready || mode === "check" || projectId !== currentProjectId || !results.isConnected) return;
+      if (mode === "formal" && (!preflight.counts.dev || !preflight.counts.holdout)) {
+        results.append(h("p", { class: "notice warn" },
+          "正式训练需要开发集和留出集。请重新冻结快照，或先选择三步试跑。"));
+        return;
+      }
+      const run = await api.startTrainingRun(projectId, payload);
+      toast(`训练已排队 · ${run.run_id}`, "ok");
+      if (projectId === currentProjectId && results.isConnected) await reload();
+    } catch (error) {
+      clear(results).append(h("p", { class: "notice danger" }, error.message));
+    } finally {
+      for (const button of buttons) button.disabled = false;
+    }
+  }
 
-  return h(
-    "div",
-    { class: "card" },
-    h("div", { class: "card-title" }, h("h3", {}, "新建训练运行"), h("div", { class: "spacer" }),
-      h("span", { class: "muted", style: { fontSize: "12px" } }, "训练读取的是冻结快照：快照一旦冻结就不可修改")),
-    h(
-      "div",
-      { class: "stack" },
-      h(
-        "div",
-        { class: "grid cols-3" },
-        field("数据快照", snapshotSelect, "按源分组切分，同一文档不跨集合"),
-        field("基座模型（本地目录）", baseModelInput, "必须是本机可访问的模型目录"),
-        field("训练后端", backendSelect, "不可用的后端已禁用")
-      ),
-      snapshotNote,
-      h(
-        "div",
-        { class: "grid cols-3" },
-        field("设备", deviceSelect, "auto 会自动探测 CUDA / CPU"),
+  preflightButton.onclick = () => submit("check");
+  smokeButton.onclick = () => submit("smoke");
+  submitButton.onclick = () => submit("formal");
+
+  return h("div", { class: "card stack" },
+    h("h2", {}, "开始训练"),
+    h("div", { class: "grid cols-2" },
+      field("训练快照", snapshotSelect),
+      field("基座模型目录", baseModelInput, "填写运行 Godfather 的电脑上的模型目录。")
+    ),
+    snapshotNote,
+    snapshots.length ? null : h("a", { href: "#/datasets" }, "前往样本与快照"),
+    h("details", { class: "stack" },
+      h("summary", {}, "高级训练参数"),
+      h("div", { class: "grid cols-3" },
+        field("训练后端", backendSelect),
+        field("设备", deviceSelect),
+        field("训练格式模板（LLaMA-Factory）", chatTemplateInput),
         field("基座修订", baseRevisionInput),
-        field("分词器修订", tokenizerRevisionInput)
-      ),
-      h(
-        "div",
-        { class: "grid cols-3" },
-        field("Chat Template", chatTemplateInput, "记录用，导出时也会用到"),
-        field("LoRA", useLoraInput, "关闭则做全参数微调"),
-        field("QLoRA（4bit）", loadIn4bitInput, "无 CUDA 时会自动降级并在日志中说明")
-      ),
-      h(
-        "div",
-        { class: "grid cols-4" },
+        field("分词器修订", tokenizerRevisionInput),
+        field("备注", notesInput),
+        field("LoRA", useLoraInput),
+        field("4bit 量化（需要 CUDA）", loadIn4bitInput),
         field("LoRA rank", loraRankInput),
         field("LoRA alpha", loraAlphaInput),
         field("LoRA dropout", loraDropoutInput),
-        field("序列长度", seqLengthInput)
-      ),
-      h(
-        "div",
-        { class: "grid cols-4" },
-        field("单卡 batch", batchSizeInput),
+        field("序列长度", seqLengthInput),
+        field("单卡批大小", batchSizeInput),
         field("梯度累积", accumStepsInput),
         field("学习率", learningRateInput),
-        field("训练轮数", epochsInput)
-      ),
-      h(
-        "div",
-        { class: "grid cols-3" },
-        field("随机种子", seedInput),
-        field("备注", notesInput),
-        field(" ", submitButton)
-      ),
-      !availableBackends.length
-        ? h(
-            "div",
-            { class: "notice warn" },
-            "当前没有可用的训练后端：提交后会在预检阶段失败，运行记录里会写明具体原因。安装 torch / transformers 或 LLaMA-Factory 后再试。"
-          )
-        : null,
-      !snapshots.length
-        ? h("div", { class: "notice warn" }, "还没有冻结的数据快照，先去「数据集版本」冻结一个。")
-        : null
-    )
+        field("训练轮数", epochsInput),
+        field("随机种子", seedInput)
+      )
+    ),
+    h("div", { class: "row" }, smokeButton, preflightButton, submitButton),
+    results
   );
 }
 
@@ -1189,15 +1179,6 @@ export async function render() {
   currentProjectId = projectId;
   if (projectChanged) expandedRunId = "";
 
-  let backendInfo = null;
-  let backendError = null;
-  try {
-    backendInfo = await api.get("/api/training/backends");
-    quantizeMethods = backendInfo?.quantize_methods || [];
-  } catch (error) {
-    backendError = error;
-  }
-
   const [snapshots, runs, modelsPayload, evaluationsResult] = await Promise.all([
     api.get(`/api/projects/${projectId}/datasets/snapshots`),
     api.get(`/api/training/runs?project_id=${projectId}`),
@@ -1212,59 +1193,31 @@ export async function render() {
 
   const models = modelsPayload?.models || [];
   const activeModel = modelsPayload?.active_model || "";
-  const resources = backendInfo?.resources || null;
-  const backends = backendInfo?.backends || [];
-  const ollamaModels = resources?.ollama_models || [];
-
-  // 渲染期间又发起了新的渲染：这次结果作废（否则会覆盖新状态）。
-  // 返回 null 而不是占位符 —— 占位符会让调用方把页面换成"加载中…"，
-  // 而更新的那次渲染的节点又被丢弃 → 页面永久卡在"加载中…"且轮询停摆。
   if (token !== renderToken) return null;
 
   const root = h("div", {});
   rootEl = root;
 
-  // ---- 标题区 ----
-  const backendSummary = backendError
-    ? pill("后端能力未知", "danger")
-    : pill(
-        `可用后端 ${backends.filter((backend) => backend.available).length}/${backends.length}`,
-        backends.some((backend) => backend.available) ? "ok" : "danger"
-      );
-  const gpuSummary = resources
-    ? pill(
-        resources.locked ? `GPU 占用中${resources.owner ? `（${resources.owner}）` : ""}` : "GPU 空闲",
-        resources.locked ? "warn" : "ok"
-      )
-    : pill("资源状态未知", "muted");
-
-  root.append(
-    h(
-      "div",
-      { class: "page-head" },
-      h(
-        "div",
-        {},
-        h("h1", {}, "训练与模型"),
-        h(
-          "div",
-          { class: "sub" },
-          "M1：真实训练、导出与评测——本页所有数字都来自后端记录，没有 mock 指标"
-        )
-      ),
-      h("div", { class: "spacer" }),
-      h("div", { class: "row" }, backendSummary, gpuSummary)
-    )
-  );
-
-  // ---- 后端能力 ----
-  root.append(buildBackendCard(backendInfo, backendError));
-
-  // ---- 资源状态 ----
-  root.append(buildResourceCard(resources));
-
-  // ---- 新建训练运行 ----
-  root.append(buildRunForm({ snapshots, backends, quantizeMethods }));
+  root.append(h("div", { class: "page-head" }, h("h1", {}, "模型与评测"),
+    h("a", { class: "btn", href: "#/dashboard" }, "返回训练")));
+  const tools = h("details", { class: "card stack" }, h("summary", {}, "高级训练参数与环境检查"));
+  tools.ontoggle = async () => {
+    if (!tools.open || tools.dataset.loaded) return;
+    tools.dataset.loaded = "true";
+    const content = h("div", { class: "stack" }, h("p", { class: "muted" }, "正在检查训练环境…"));
+    tools.append(content);
+    try {
+      const data = await api.trainingBackends();
+      if (!tools.isConnected) return;
+      quantizeMethods = data.quantize_methods || [];
+      clear(content).append(buildRunForm({ snapshots, backends: data.backends || [] }),
+        buildBackendCard(data, null), buildResourceCard(data.resources));
+    } catch (error) {
+      clear(content).append(h("p", { class: "notice danger" }, error.message));
+      delete tools.dataset.loaded;
+    }
+  };
+  root.append(tools);
 
   // ---- 训练运行 ----
   runsHost = buildRunsCard(runs);
@@ -1297,7 +1250,15 @@ export async function render() {
   root.append(buildModelsCard(models, activeModel));
 
   // ---- 评测 ----
-  root.append(buildEvaluationForm({ snapshots, models, activeModel, ollamaModels }));
+  const evaluate = h("details", { class: "card stack" }, h("summary", {}, "评测模型"));
+  evaluate.ontoggle = async () => {
+    if (!evaluate.open || evaluate.dataset.loaded) return;
+    evaluate.dataset.loaded = "true";
+    let ollamaModels = [];
+    try { ollamaModels = (await api.trainingResources()).ollama_models || []; } catch {}
+    if (evaluate.isConnected) evaluate.append(buildEvaluationForm({ snapshots, models, activeModel, ollamaModels }));
+  };
+  root.append(evaluate);
 
   evaluationsHost = h("div", {});
   evaluationsHost.append(buildEvaluationsCard(evaluations, evaluationsResult.error));

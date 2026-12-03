@@ -5,7 +5,7 @@
 - 只依赖 transformers + peft（trl 可选）；不依赖 LLaMA-Factory；
 - 全程把进度以 JSONL 形式打到 stdout（{"event": "step", ...}），便于上层解析；
 - 只在 assistant 回答上计算 loss（prompt 部分 label 置 -100）；
-- 4bit（QLoRA）在没有 bitsandbytes 或没有 CUDA 时**明确降级**并记录，不假装用了 QLoRA。
+- 4bit（QLoRA）需要 CUDA 和 bitsandbytes。
 
 注意：这是真实的训练脚本，不接受 mock。无法训练时以非零退出码结束并说明原因。
 """
@@ -123,29 +123,33 @@ def main() -> int:
         device = "cuda" if torch.cuda.is_available() else "cpu"
     else:
         device = device_request
+    if device == "cuda" and not torch.cuda.is_available():
+        emit({"event": "fatal", "message": "CUDA 不可用，请检查当前 Python 环境中的 PyTorch"})
+        return 2
     log(f"计算设备：{device}（torch {torch.__version__}）")
 
     # ---- 4bit / QLoRA 判定 ----
     use_4bit = bool(config.get("load_in_4bit"))
     quant_mode = "none"
     if use_4bit:
-        if device != "cuda":
-            log("请求 4bit，但当前没有 CUDA：降级为非量化训练（如实记录）", level="warning")
-            use_4bit = False
-        else:
-            try:
-                import bitsandbytes
+        if device != "cuda" or not config.get("use_lora", True):
+            emit({"event": "fatal", "message": "4bit 训练需要 CUDA 和 LoRA，CPU 试跑请关闭 4bit"})
+            return 2
+        try:
+            from bitsandbytes.cextension import lib
 
-                quant_mode = "nf4"
-            except Exception as exc:
-                log(f"bitsandbytes 不可用（{exc}）：降级为非量化训练", level="warning")
-                use_4bit = False
+            if not getattr(lib, "compiled_with_cuda", False):
+                raise RuntimeError("bitsandbytes 的 CUDA 库未加载")
+        except Exception as exc:
+            emit({"event": "fatal", "message": f"bitsandbytes 不可用：{exc}"})
+            return 2
+        quant_mode = "nf4"
 
     # ---- 分词器 ----
     tokenizer = AutoTokenizer.from_pretrained(
         base_model,
         revision=config.get("tokenizer_revision") or None,
-        trust_remote_code=True,
+        trust_remote_code=False,
     )
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
@@ -312,7 +316,12 @@ def main() -> int:
     dataset = SFTDataset(records)
 
     # ---- 模型 ----
-    load_kwargs: dict[str, Any] = {"trust_remote_code": True, "low_cpu_mem_usage": True}
+    load_kwargs: dict[str, Any] = {
+        "trust_remote_code": False, "low_cpu_mem_usage": True, "use_safetensors": True,
+    }
+    model_dtype = torch.float32
+    if device == "cuda":
+        model_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
     if config.get("base_revision"):
         load_kwargs["revision"] = config["base_revision"]
     if quant_mode == "nf4":
@@ -320,18 +329,20 @@ def main() -> int:
 
         load_kwargs["quantization_config"] = BitsAndBytesConfig(
             load_in_4bit=True,
-            bnb_4bit_compute_dtype=torch.bfloat16,
+            bnb_4bit_compute_dtype=model_dtype,
             bnb_4bit_quant_type="nf4",
             bnb_4bit_use_double_quant=True,
         )
         load_kwargs["device_map"] = {"": 0}
     else:
-        load_kwargs.update(dtype_kwargs(torch.float32 if device == "cpu" else torch.bfloat16))
+        load_kwargs.update(dtype_kwargs(model_dtype))
 
     log(f"加载基座模型：{base_model}")
     model = AutoModelForCausalLM.from_pretrained(base_model, **load_kwargs)
     model.config.use_cache = False
 
+    gradient_checkpointing = bool(config.get("gradient_checkpointing", True))
+    checkpointing_options = {"use_reentrant": False}
     used_lora = False
     if config.get("use_lora", True):
         try:
@@ -339,7 +350,9 @@ def main() -> int:
 
             if quant_mode == "nf4":
                 model = prepare_model_for_kbit_training(
-                    model, use_gradient_checkpointing=bool(config.get("gradient_checkpointing", True))
+                    model,
+                    use_gradient_checkpointing=gradient_checkpointing,
+                    gradient_checkpointing_kwargs=checkpointing_options,
                 )
             lora_config = LoraConfig(
                 r=int(config.get("lora_rank", 16)),
@@ -353,7 +366,8 @@ def main() -> int:
             model.print_trainable_parameters()
             used_lora = True
         except Exception as exc:
-            log(f"LoRA 不可用（{exc}）：退化为全参数训练", level="warning")
+            emit({"event": "fatal", "message": f"无法初始化 LoRA：{exc}"})
+            return 2
 
     if device == "cpu":
         model.to("cpu")
@@ -372,13 +386,16 @@ def main() -> int:
         "weight_decay": float(config.get("weight_decay", 0.0)),
         "lr_scheduler_type": config.get("lr_scheduler_type", "cosine"),
         "logging_steps": int(config.get("logging_steps", 5)),
+        "logging_nan_inf_filter": False,
         "save_steps": int(config.get("save_steps", 100)),
         "save_total_limit": 2,
         "max_steps": int(config.get("max_steps", -1)),
         "seed": int(config.get("seed", 42)),
         "bf16": False,
         "fp16": False,
-        "gradient_checkpointing": bool(config.get("gradient_checkpointing", True)),
+        "use_cpu": device == "cpu",
+        "gradient_checkpointing": gradient_checkpointing,
+        "gradient_checkpointing_kwargs": checkpointing_options,
         "report_to": [],
         "optim": config.get("optim") or "adamw_torch",
         "remove_unused_columns": False,
@@ -430,9 +447,14 @@ def main() -> int:
 
     class LoggingTrainer(Trainer):
         def log(self, logs: dict, *a, **kw):
+            for metric in ("loss", "train_loss", "grad_norm"):
+                value = logs.get(metric)
+                if value is not None and not math.isfinite(value):
+                    raise ValueError(f"{metric} 为非有限值，训练已终止")
             super().log(logs, *a, **kw)
             payload = {"event": "step", **{k: v for k, v in logs.items() if isinstance(v, (int, float))}}
             payload["step"] = int(self.state.global_step)
+            payload["total_steps"] = int(self.state.max_steps)
             epoch = float(logs.get("epoch") or 0.0)
             payload["epoch"] = round(epoch, 4)
             emit(payload)
@@ -466,6 +488,33 @@ def main() -> int:
         return 5
     tokenizer.save_pretrained(str(adapter_dir))
 
+    review_limit = (config.get("extra") or {}).get("review_samples", 0)
+    if review_limit:
+        model.eval()
+        records_by_source = {}
+        for item in records:
+            records_by_source.setdefault(item.get("source_group_id") or item.get("id"), item)
+        selected = list(records_by_source.values())
+        step = max(1, len(selected) // int(review_limit))
+        with (output_dir / "review_predictions.jsonl").open("w", encoding="utf-8") as review_file:
+            for item in selected[::step][:int(review_limit)]:
+                messages = item["messages"]
+                review = {"id": item["id"], "input": messages[1]["content"], "reference": messages[2]["content"]}
+                try:
+                    prompt, _ = render(item)
+                    device_for_input = model.get_input_embeddings().weight.device
+                    encoded = tokenizer(
+                        prompt, add_special_tokens=False, truncation=True, max_length=max_len,
+                        return_tensors="pt", return_token_type_ids=False,
+                    ).to(device_for_input)
+                    with torch.inference_mode():
+                        output = model.generate(**encoded, max_new_tokens=384, do_sample=False)
+                    review["prediction"] = tokenizer.decode(output[0, encoded.input_ids.shape[1]:], skip_special_tokens=True)
+                except (ValueError, RuntimeError) as exc:
+                    review["error"] = str(exc)
+                    log(f"审核预测失败：{exc}", level="warning")
+                review_file.write(json.dumps(review, ensure_ascii=False) + "\n")
+
     metrics = {
         "train_loss": float(getattr(result, "training_loss", 0.0) or 0.0),
         "truncated_samples": len(truncated_samples),
@@ -479,7 +528,7 @@ def main() -> int:
         "device": device,
         "quantization": quant_mode,
         "used_lora": used_lora,
-        # 产物类型：LoRA 适配器 还是 完整模型（PEFT 不可用时会降级）
+        # 产物类型：LoRA 适配器或完整模型。
         "artifact_type": "adapter" if used_lora else "full",
         "max_seq_length": max_len,
         "seed": int(config.get("seed", 42)),

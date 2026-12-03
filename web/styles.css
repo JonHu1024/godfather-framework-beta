@@ -1130,3 +1130,100 @@ dialog.modal::backdrop {
   .wb-col { min-height: 340px; max-height: 75dvh; height: auto !important; }
   .cols-2, .cols-3, .cols-4 { grid-template-columns: 1fr; }
 }
+.advanced-nav > summary,
+.material-tree summary,
+.card > summary {
+  cursor: pointer;
+}
+
+.material-tree {
+  list-style: none;
+  margin: 0;
+  padding-inline-start: 0;
+}
+
+.material-tree .material-tree,
+.material-children {
+  margin: 0.35rem 0 0.5rem 0.6rem;
+  padding-inline-start: 0.8rem;
+  border-inline-start: 1px solid var(--border, #d7dbe0);
+}
+
+.material-tree li {
+  padding-block: 0.25rem;
+}
+
+.material-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 0.75rem;
+}
+
+.material-select {
+  margin-block-start: 0.55rem;
+}
+
+.material-row summary {
+  padding-block: 0.3rem;
+  overflow-wrap: anywhere;
+}
+
+.material-delete {
+  color: var(--danger);
+}
+
+.review-columns {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.45fr);
+  align-items: start;
+  gap: 1rem;
+}
+
+.review-pane {
+  min-width: 0;
+}
+
+@media (max-width: 780px) {
+  .review-columns {
+    grid-template-columns: 1fr;
+  }
+
+  .review-pane > .artifact-preview {
+    max-height: 16rem;
+  }
+}
+
+.material-tree summary .pill,
+.round-materials a {
+  margin-inline-start: 0.6rem;
+}
+
+.artifact-preview {
+  max-height: 28rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.review-pdf {
+  max-height: 68vh;
+  overflow: auto;
+}
+
+.app-shell.is-collapsed .advanced-nav > .nav-group-label {
+  display: block;
+  font-size: 0;
+  text-align: center;
+}
+
+.app-shell.is-collapsed .advanced-nav > .nav-group-label::after {
+  content: "⋯";
+  font-size: 1rem;
+}
+
+progress {
+  max-width: min(26rem, 100%);
+  width: 14rem;
+  accent-color: var(--accent);
+}

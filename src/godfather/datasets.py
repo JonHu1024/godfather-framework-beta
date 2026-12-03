@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -39,12 +40,12 @@ def normalize_ratios(ratios: dict[str, float] | None) -> dict[str, float]:
             val = float(source.get(split, 0.0))
         except (TypeError, ValueError) as exc:
             raise ValueError(f"切分比例 {split} 必须是数字") from exc
-        if val < 0.0:
-            raise ValueError(f"切分比例 {split} 不能为负数：{val}")
+        if not math.isfinite(val) or val < 0.0:
+            raise ValueError(f"切分比例 {split} 必须是有限的非负数")
         cleaned[split] = val
     total = sum(cleaned.values())
-    if total <= 0.0:
-        raise ValueError("train / dev / holdout 比例之和必须大于 0")
+    if not math.isfinite(total) or total <= 0.0:
+        raise ValueError("train / dev / holdout 比例之和必须是有限的正数")
     return {split: value / total for split, value in cleaned.items()}
 
 
@@ -92,6 +93,8 @@ def _input_content_key(example: dict) -> str:
             payload = raw
         if not isinstance(payload, dict):
             payload = {}
+    if example.get("task_type") == "general_sft":
+        return _fingerprint(str(payload.get("prompt") or payload.get("markdown") or "").strip())
     markdown = str(payload.get("markdown") or "")
     blocks = payload.get("blocks") or []
     texts = []
@@ -113,8 +116,8 @@ def _cluster_groups_by_content(groups: dict[str, list[dict]]) -> list[set[str]]:
 
     1) **输入相同**（同一篇文档被教师跑了两次，输出不同）：
        模型在 dev 上见过同一份原文，指标虚高；
-    2) **目标相同**（不同原文生成了同一段 TeX）：
-       模型在 dev 上见过标准答案，指标虚高。
+    2) LaTeX 的目标全文相同，不同原文可能来自同一份标准答案。
+       通用微调的答案可能只是分类标签，同一个标签可出现在不同划分。
 
     只按 (输入+目标) 一起做指纹是不够的：第 1 种情况指纹会不同，
     于是同一篇文档会被分到不同划分里。
@@ -145,8 +148,11 @@ def _cluster_groups_by_content(groups: dict[str, list[dict]]) -> list[set[str]]:
     for group, group_examples in groups.items():
         for example in group_examples:
             input_key = _input_content_key(example)
-            target_key = _fingerprint(example.get("target_payload_json") or "")
-            for seen, key in ((seen_input, input_key), (seen_target, target_key)):
+            fingerprints = [(seen_input, input_key)]
+            if example.get("task_type") != "general_sft":
+                target_key = _fingerprint(example.get("target_payload_json") or "")
+                fingerprints.append((seen_target, target_key))
+            for seen, key in fingerprints:
                 if key in seen:
                     union(seen[key], group)
                 else:
@@ -161,7 +167,14 @@ def _cluster_groups_by_content(groups: dict[str, list[dict]]) -> list[set[str]]:
 def collect_examples(db: Database, project_id: str, *, statuses: tuple[str, ...] = ("accepted",)) -> list[dict]:
     placeholders = ",".join("?" for _ in statuses)
     return db.query_all(
-        f"SELECT * FROM training_examples WHERE project_id = ? AND status IN ({placeholders}) ORDER BY created_at",
+        f"SELECT e.* FROM training_examples e WHERE e.project_id = ? AND e.status IN ({placeholders}) "
+        "AND NOT EXISTS (SELECT 1 FROM source_documents s WHERE s.project_id=e.project_id "
+        "AND s.status='removed' AND (s.id=e.source_group_id OR EXISTS "
+        "(SELECT 1 FROM documents d WHERE d.source_document_id=s.id "
+        "AND (d.id=e.source_group_id OR substr(e.source_group_id, 1, length(d.id)+1)=d.id||':')))) "
+        "AND NOT EXISTS (SELECT 1 FROM artifacts a WHERE a.id=json_extract(e.teacher_json,'$.artifact_id') "
+        "AND a.project_id=e.project_id AND json_extract(a.meta_json,'$.removed')=1) "
+        "ORDER BY e.created_at",
         (project_id, *statuses),
     )
 

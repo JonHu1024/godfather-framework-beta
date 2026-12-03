@@ -261,7 +261,7 @@ export async function render(state) {
     );
 
     modal({
-      title: "冻结可复现数据集快照 (BUG-09)",
+      title: "冻结训练数据快照",
       body: h(
         "div",
         { class: "stack" },
@@ -328,7 +328,11 @@ export async function render(state) {
     h(
       "section",
       { class: "card stack", "data-testid": "ds-snapshots-card" },
-      h("h2", {}, `已冻结快照 (${snapshots.length})`),
+      h("div", { class: "row-between" },
+        h("h2", {}, `已冻结快照 (${snapshots.length})`),
+        snapshots.some((snapshot) => snapshot.counts?.train > 0)
+          ? h("a", { class: "btn primary sm", href: "#/training" }, "前往训练")
+          : null),
       snapshots.length
         ? table(
             ["版本号", "train / dev / holdout", "SHA-256 摘要", "落盘路径", "冻结时间"],

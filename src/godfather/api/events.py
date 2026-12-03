@@ -49,7 +49,7 @@ _sse_lock = threading.Lock()
 
 @router.get("/api/events")
 async def stream_events(
-    request: Request, project_id: str = "", after: int = 0, all_projects: bool = False
+    request: Request, project_id: str = "", after: int = 0, all_projects: bool = False, live: bool = False
 ) -> StreamingResponse:
     """事件流（SSE）。
 
@@ -71,9 +71,20 @@ async def stream_events(
     header_last = request.headers.get("last-event-id")
     if header_last and header_last.isdigit():
         last_id = int(header_last)
+    elif live and not last_id:
+        last_id = await asyncio.to_thread(ctx.db.scalar, "SELECT COALESCE(MAX(id),0) FROM events")
 
     session_project = getattr(request.state, "pairing_project", None)
     scope = session_project or project_id or ("" if all_projects else None)
+    released = False
+
+    def release_connection() -> None:
+        global _sse_connections
+        nonlocal released
+        with _sse_lock:
+            if not released:
+                released = True
+                _sse_connections = max(0, _sse_connections - 1)
 
     async def generator():
         nonlocal last_id
@@ -98,7 +109,7 @@ async def stream_events(
                         yield ": keep-alive\n\n"
                 await asyncio.sleep(0.5)
         finally:
-            _release_sse_connection()
+            release_connection()
 
     # 生成器可能一次都没被启动（客户端在响应头后就断开），
     # 这时生成器里的 finally 不会执行 → 连接计数只增不减，
@@ -108,13 +119,7 @@ async def stream_events(
         generator(),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache"},
-        background=BackgroundTask(_release_sse_connection),
+        background=BackgroundTask(release_connection),
     )
-
-
-def _release_sse_connection() -> None:
-    global _sse_connections
-    with _sse_lock:
-        _sse_connections = max(0, _sse_connections - 1)
 
 

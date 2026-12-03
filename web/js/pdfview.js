@@ -7,6 +7,7 @@ export class PdfView {
   constructor(container) {
     this.container = container;
     this.doc = null;
+    this._loadingTask = null;
     this.pages = [];
     this.texts = [];
     this.scale = 1.0;
@@ -33,6 +34,10 @@ export class PdfView {
     if (this._observer) {
       this._observer.disconnect();
       this._observer = null;
+    }
+    if (this._loadingTask) {
+      this._loadingTask.destroy().catch(() => {});
+      this._loadingTask = null;
     }
     if (this.doc && typeof this.doc.destroy === "function") {
       this.doc.destroy().catch(() => {});
@@ -91,7 +96,15 @@ export class PdfView {
 
   async load(url) {
     this.destroy();
-    this.doc = await pdfjsLib.getDocument({ url, withCredentials: false }).promise;
+    const loadingTask = pdfjsLib.getDocument({ url, withCredentials: false });
+    this._loadingTask = loadingTask;
+    try {
+      const pdf = await loadingTask.promise;
+      if (this._loadingTask !== loadingTask) return;
+      this.doc = pdf;
+    } finally {
+      if (this._loadingTask === loadingTask) this._loadingTask = null;
+    }
     this.pages = [];
     this.texts = [];
     this.container.innerHTML = "";

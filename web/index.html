@@ -41,48 +41,43 @@
     <div class="sidebar-scroll">
       <div class="nav-group">
         <div class="nav-group-label">工作区</div>
-        <a href="#/dashboard" data-nav="dashboard" data-testid="nav-dashboard" title="总览">
+        <a href="#/dashboard" data-nav="dashboard" data-testid="nav-dashboard" title="训练">
           <svg class="nav-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="5" height="5" rx="1.2"/><rect x="9" y="2" width="5" height="5" rx="1.2"/><rect x="2" y="9" width="5" height="5" rx="1.2"/><rect x="9" y="9" width="5" height="5" rx="1.2"/></svg>
-          <span class="nav-label">总览</span>
+          <span class="nav-label">训练</span>
         </a>
         <a href="#/materials" data-nav="materials" data-testid="nav-materials" title="材料">
           <svg class="nav-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 4.5A1.5 1.5 0 0 1 4 3h3l1.3 1.5H12A1.5 1.5 0 0 1 13.5 6v5.5A1.5 1.5 0 0 1 12 13H4a1.5 1.5 0 0 1-1.5-1.5V4.5z"/></svg>
           <span class="nav-label">材料</span>
         </a>
-        <a href="#/documents" data-nav="documents" data-testid="nav-documents" title="文档">
-          <svg class="nav-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M4 2.5h5.5L13 6v7.5A1.5 1.5 0 0 1 11.5 15h-7A1.5 1.5 0 0 1 3 13.5V4A1.5 1.5 0 0 1 4.5 2.5z"/><path d="M9.5 2.5V6H13"/></svg>
-          <span class="nav-label">文档</span>
-        </a>
-        <a href="#/queue" data-nav="queue" data-testid="nav-queue" title="生成与队列">
-          <svg class="nav-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4.5h10M3 8h10M3 11.5h6"/></svg>
-          <span class="nav-label">生成与队列</span>
-          <span class="nav-badge hidden" id="badge-jobs">0</span>
+        <a href="#/inbox" data-nav="inbox" data-testid="nav-inbox" title="待决策">
+          <svg class="nav-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 9.5h3.2l1.2 1.8h2.2l1.2-1.8h3.2"/><rect x="2.5" y="3" width="11" height="10" rx="2"/></svg>
+          <span class="nav-label">待决策</span>
+          <span class="nav-badge hidden" id="badge-inbox">0</span>
         </a>
         <a href="#/workbench" data-nav="workbench" data-testid="nav-workbench" title="批注工作台">
-          <svg class="nav-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="11" rx="2"/><path d="M6 2.5v11M10.5 2.5v11"/></svg>
+          <svg class="nav-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="m3 12 .6-3L11 1.7l3.3 3.3L7 12.4 3 13zM10 3l3 3M3 13l3.8-.7"/></svg>
           <span class="nav-label">批注工作台</span>
-          <span class="nav-badge hidden" id="badge-ann">0</span>
         </a>
       </div>
 
-      <div class="nav-group">
-        <div class="nav-group-label">数据与训练</div>
-        <a href="#/policy" data-nav="policy" data-testid="nav-policy" title="策略规则">
+      <details class="nav-group advanced-nav">
+        <summary class="nav-group-label">高级工具</summary>
+        <a href="#/policy" data-nav="policy" data-testid="nav-policy" title="转换规则">
           <svg class="nav-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4h10M5 8h6M6.5 12h3"/></svg>
-          <span class="nav-label">策略规则</span>
+          <span class="nav-label">转换规则</span>
         </a>
-        <a href="#/datasets" data-nav="datasets" data-testid="nav-datasets" title="样本与快照">
+        <a href="#/datasets" data-nav="datasets" data-testid="nav-datasets" title="训练数据版本">
           <svg class="nav-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="8" cy="4.2" rx="5" ry="2"/><path d="M3 4.2v3.8c0 1.1 2.24 2 5 2s5-.9 5-2V4.2M3 8v3.8c0 1.1 2.24 2 5 2s5-.9 5-2V8"/></svg>
-          <span class="nav-label">样本与快照</span>
+          <span class="nav-label">训练数据版本</span>
         </a>
-        <a href="#/training" data-nav="training" data-testid="nav-training" title="训练与模型">
+        <a href="#/training" data-nav="training" data-testid="nav-training" title="模型与评测">
           <svg class="nav-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 11.5l3.5-4 2.5 2.5 4.5-5.5"/><path d="M10.5 4.5H13v2.5"/></svg>
-          <span class="nav-label">训练与模型</span>
+          <span class="nav-label">模型与评测</span>
         </a>
-      </div>
+      </details>
 
       <div class="nav-group">
-        <div class="nav-group-label">系统</div>
+        <div class="nav-group-label">设置</div>
         <a href="#/models" data-nav="models" data-testid="nav-models" title="模型接入">
           <svg class="nav-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><rect x="4.5" y="4.5" width="7" height="7" rx="1.5"/><path d="M6.5 2v2.5M9.5 2v2.5M6.5 11.5V14M9.5 11.5V14M2 6.5h2.5M2 9.5h2.5M11.5 6.5H14M11.5 9.5H14"/></svg>
           <span class="nav-label">模型接入</span>
@@ -90,11 +85,6 @@
         <a href="#/plugins" data-nav="plugins" data-testid="nav-plugins" title="插件管理">
           <svg class="nav-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2.5v2.2a1.3 1.3 0 0 0 2.6 0V2.5M3.5 5.5h9v3a2.5 2.5 0 0 1-2.5 2.5H8v2.5H6V11A2.5 2.5 0 0 1 3.5 8.5v-3z"/></svg>
           <span class="nav-label">插件管理</span>
-        </a>
-        <a href="#/inbox" data-nav="inbox" data-testid="nav-inbox" title="收件箱">
-          <svg class="nav-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 9.5h3.2l1.2 1.8h2.2l1.2-1.8h3.2"/><rect x="2.5" y="3" width="11" height="10" rx="2"/></svg>
-          <span class="nav-label">收件箱</span>
-          <span class="nav-badge hidden" id="badge-inbox">0</span>
         </a>
         <a href="#/guide" data-nav="guide" data-testid="nav-guide" title="使用说明">
           <svg class="nav-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="5.75"/><path d="M8 7.5v3.5M8 5.3v.2"/></svg>
@@ -128,7 +118,6 @@
     </header>
 
     <main id="main" class="main" data-testid="main-content">
-      <div class="loading">加载中…</div>
     </main>
   </div>
 

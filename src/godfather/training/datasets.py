@@ -115,8 +115,8 @@ def load_snapshot_examples(db: Database, snapshot_id: str) -> list[dict]:
     if not snapshot:
         return []
     path = Path(snapshot["jsonl_path"])
-    if not path.exists():
-        return []
+    if not path.is_file():
+        raise ValueError(f"快照文件缺失：{snapshot_id}，请重新冻结快照")
     raw_bytes = path.read_bytes()
     expected = (snapshot["sha256"] or "").strip()
     if expected:
@@ -136,7 +136,17 @@ def load_snapshot_examples(db: Database, snapshot_id: str) -> list[dict]:
     return records
 
 
-ALLOWED_SPLITS = ("train", "dev", "holdout")
+TRAIN_SPLIT = "train"
+TRAIN_EVAL_SPLIT = "dev"
+
+
+def validate_training_splits(train_split: str, eval_split: str) -> None:
+    if train_split == eval_split:
+        raise ValueError("训练划分与评测划分不能相同")
+    if train_split != TRAIN_SPLIT:
+        raise ValueError("未知的训练划分：训练只能使用 train")
+    if eval_split != TRAIN_EVAL_SPLIT:
+        raise ValueError("训练期间的评测只能使用 dev；holdout 仅用于独立验收")
 
 
 def prepare_dataset(
@@ -150,14 +160,7 @@ def prepare_dataset(
     max_eval: int = 32,
     taskpacks: Any = None,
 ) -> PreparedDataset:
-    # split 必须是固定枚举：否则 "../../../escaped" 这类值会把文件写到数据集目录之外，
-    # 而且 train/dev 互换会让"训练集"与"评测集"悄悄对调。
-    if train_split not in ALLOWED_SPLITS:
-        raise ValueError(f"未知的训练划分：{train_split}（允许：{', '.join(ALLOWED_SPLITS)}）")
-    if eval_split not in ALLOWED_SPLITS:
-        raise ValueError(f"未知的评测划分：{eval_split}（允许：{', '.join(ALLOWED_SPLITS)}）")
-    if train_split == eval_split:
-        raise ValueError("训练划分与评测划分不能相同")
+    validate_training_splits(train_split, eval_split)
 
     records = load_snapshot_examples(db, snapshot_id)
     directory = Path(output_dir) / "dataset"
@@ -186,20 +189,21 @@ def prepare_dataset(
         newline="\n",
     )
 
-    # LLaMA-Factory 的 alpaca 风格数据集登记表
+    # LLaMA-Factory 按顶层数据集名称查找 OpenAI messages 格式的文件。
     dataset_info = {
-        "identity": {
-            train_split: {
-                "file_name": train_path.name,
-                "columns": {"prompt": "instruction", "query": "input", "response": "output"},
-                "tags": {"role_tag": "from", "query_tag": "human", "value_tag": "gpt"},
-            },
-            eval_split: {
-                "file_name": dev_path.name,
-                "columns": {"prompt": "instruction", "query": "input", "response": "output"},
-                "tags": {"role_tag": "from", "query_tag": "human", "value_tag": "gpt"},
+        f"godfather_{split}": {
+            "file_name": path.name,
+            "formatting": "sharegpt",
+            "columns": {"messages": "messages"},
+            "tags": {
+                "role_tag": "role",
+                "content_tag": "content",
+                "user_tag": "user",
+                "assistant_tag": "assistant",
+                "system_tag": "system",
             },
         }
+        for split, path in ((train_split, train_path), (eval_split, dev_path))
     }
     (directory / "dataset_info.json").write_text(
         json.dumps(dataset_info, ensure_ascii=False, indent=2), encoding="utf-8", newline="\n"
@@ -209,6 +213,7 @@ def prepare_dataset(
     for record in train_records:
         origin = record.get("label_origin") or "unknown"
         origins[origin] = origins.get(origin, 0) + 1
+    system_prompts = {record["messages"][0]["content"] for record in train_messages}
 
     manifest = {
         "snapshot_id": snapshot_id,
@@ -220,7 +225,8 @@ def prepare_dataset(
         "source_groups": sorted({r.get("source_group_id", "") for r in train_records}),
         "train_sha256": sha256_text(train_path.read_text(encoding="utf-8")),
         "eval_sha256": sha256_text(dev_path.read_text(encoding="utf-8")),
-        "system_prompt": SYSTEM_PROMPT,
+        "system_prompt": next(iter(system_prompts)) if len(system_prompts) == 1 else "",
+        "system_prompt_count": len(system_prompts),
     }
     (directory / "manifest.json").write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8", newline="\n"

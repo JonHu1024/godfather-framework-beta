@@ -2,12 +2,12 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
-from typing import Any
+from pathlib import Path, PurePosixPath
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from ..context import AppContext
 from ..controller import actions as controller_actions
@@ -28,6 +28,7 @@ MATERIAL_KINDS = {
     "reference_md": "text/markdown",
     "reference_tex": "application/x-tex",
     "reference_pdf": "application/pdf",
+    "target_tex": "application/x-tex",
 }
 
 
@@ -437,15 +438,26 @@ def project_overview(project_id: str, ctx: AppContext = Depends(get_ctx)) -> dic
     }
 
 
+@router.get("/api/projects/{project_id}/activity-counts")
+def activity_counts(project_id: str, ctx: AppContext = Depends(get_ctx)) -> dict:
+    return ctx.db.query_one(
+        "SELECT (SELECT count(*) FROM jobs WHERE project_id=? AND status IN ('queued','running')) AS jobs, "
+        "(SELECT count(*) FROM question_cards WHERE project_id=? AND status='open') AS inbox",
+        (project_id, project_id),
+    )
+
+
 # --------------------------------------------------------------------------
 # 材料（导入）
 # --------------------------------------------------------------------------
 @router.post("/api/projects/{project_id}/materials")
-async def upload_material(
+def upload_material(
     project_id: str,
     kind: str = Form("markdown"),
     filename: str = Form(""),
     dialect: str = Form("pandoc-markdown"),
+    source_id: str = Form(""),
+    reference_id: str = Form(""),
     ctx: AppContext = Depends(get_ctx),
     file: UploadFile = File(...),
 ) -> dict:
@@ -472,7 +484,7 @@ async def upload_material(
     chunks: list[bytes] = []
     total = 0
     while True:
-        chunk = await file.read(1024 * 1024)
+        chunk = file.file.read(1024 * 1024)
         if not chunk:
             break
         total += len(chunk)
@@ -483,14 +495,58 @@ async def upload_material(
     if not payload:
         raise HTTPException(status_code=400, detail="空文件")
     name = filename or (file.filename or "upload.bin")
+    source = None
+    if kind == "target_tex":
+        source = ctx.db.query_one(
+            "SELECT id FROM source_documents WHERE project_id=? AND id=? AND status!='removed'",
+            (project_id, source_id),
+        )
+        if not source or project.get("taskpack") != "markdown_to_latex":
+            raise HTTPException(status_code=404, detail="请选择本项目的 Markdown 材料")
+        try:
+            tex = payload.decode("utf-8-sig")
+        except UnicodeDecodeError as exc:
+            raise HTTPException(status_code=422, detail="TeX 文件需要使用 UTF-8 编码") from exc
+        if not tex.strip():
+            raise HTTPException(status_code=422, detail="TeX 为空")
+    if reference_id and (
+        not kind.startswith("reference_")
+        or not ctx.db.scalar("SELECT 1 FROM reference_examples WHERE id=? AND project_id=?", (reference_id, project_id))
+    ):
+        raise HTTPException(status_code=404, detail="参考样例不存在")
     media_type = MATERIAL_KINDS[kind]
     artifact = ctx.store.put_bytes(
         project_id,
         "asset" if kind == "asset" else kind,
         payload,
         media_type=media_type,
-        meta={"filename": name, "kind": kind},
+        meta={"filename": name, "kind": kind, **({"removed": False} if kind == "asset" else {})},
     )
+
+    if source:
+        with ctx.db.transaction() as conn:
+            if ctx.db.scalar(
+                "SELECT 1 FROM jobs WHERE project_id=? AND type='training.round' "
+                "AND (status='queued' OR (status='running' AND stage IN ('','preflight','prepare','generate')))",
+                (project_id,),
+            ):
+                raise HTTPException(status_code=409, detail="正在整理本轮材料，请在模型训练开始后再更换 TeX")
+            if not ctx.db.scalar(
+                "SELECT 1 FROM source_documents WHERE id=? AND status!='removed'", (source_id,)
+            ):
+                raise HTTPException(status_code=409, detail="材料已移除")
+            conn.execute(
+                "INSERT INTO material_targets(source_id, tex_artifact_id) VALUES(?,?) "
+                "ON CONFLICT(source_id) DO UPDATE SET tex_artifact_id=excluded.tex_artifact_id",
+                (source_id, artifact["id"]),
+            )
+            conn.execute(
+                "UPDATE training_examples SET status='superseded', updated_at=? "
+                "WHERE project_id=? AND source_group_id=? AND status IN ('accepted','candidate') "
+                "AND COALESCE(json_extract(teacher_json, '$.paired_artifact_id'), '') != ?",
+                (now_iso(), project_id, source_id, artifact["id"]),
+            )
+        return {"artifact": artifact, "source_document_id": source_id}
 
     document_id = None
     if kind in {"markdown", "corpus", "dataset"}:
@@ -544,13 +600,23 @@ async def upload_material(
         }
 
     if kind.startswith("reference_"):
+        if reference_id:
+            column = {"reference_md": "md_artifact_id", "reference_tex": "tex_artifact_id", "reference_pdf": "pdf_artifact_id"}[kind]
+            with ctx.db.transaction() as conn:
+                cursor = conn.execute(
+                    f"UPDATE reference_examples SET {column}=? WHERE id=? AND project_id=?",
+                    (artifact["id"], reference_id, project_id),
+                )
+                if not cursor.rowcount:
+                    raise HTTPException(status_code=409, detail="参考样例已移除")
+            return {"artifact": artifact, "reference_id": reference_id}
         reference_id = new_id("ref")
         ctx.db.insert(
             "reference_examples",
             {
                 "id": reference_id,
                 "project_id": project_id,
-                "title": Path(name).stem,
+                "title": str(PurePosixPath(name.replace("\\", "/")).with_suffix("")),
                 "md_artifact_id": artifact["id"] if kind == "reference_md" else None,
                 "tex_artifact_id": artifact["id"] if kind == "reference_tex" else None,
                 "pdf_artifact_id": artifact["id"] if kind == "reference_pdf" else None,
@@ -567,7 +633,7 @@ async def upload_material(
 @router.get("/api/projects/{project_id}/materials")
 def list_materials(project_id: str, ctx: AppContext = Depends(get_ctx)) -> dict:
     sources = ctx.db.query_all(
-        "SELECT * FROM source_documents WHERE project_id = ? ORDER BY created_at DESC", (project_id,)
+        "SELECT * FROM source_documents WHERE project_id = ? AND status != 'removed' ORDER BY created_at DESC", (project_id,)
     )
     for source in sources:
         source["meta"] = json.loads(source.pop("meta_json") or "{}")
@@ -578,21 +644,114 @@ def list_materials(project_id: str, ctx: AppContext = Depends(get_ctx)) -> dict:
     return {"source_documents": sources, "reference_examples": references, "artifacts": artifacts}
 
 
+@router.get("/api/projects/{project_id}/material-tree")
+def material_tree(project_id: str, ctx: AppContext = Depends(get_ctx)) -> dict:
+    if not ctx.project(project_id):
+        raise HTTPException(status_code=404, detail="项目不存在")
+    sources = ctx.db.query_all(
+        "SELECT s.id, s.filename, s.artifact_id, d.id AS document_id, t.tex_artifact_id AS target_tex_id, "
+        "g.id AS generation_id, g.tex_artifact_id, g.pdf_artifact_id, g.status AS generation_status "
+        "FROM source_documents s LEFT JOIN material_targets t ON t.source_id=s.id "
+        "LEFT JOIN documents d ON d.id=(SELECT id FROM documents WHERE source_document_id=s.id "
+        "ORDER BY updated_at DESC, id DESC LIMIT 1) "
+        "LEFT JOIN generations g ON g.id=(SELECT id FROM generations WHERE document_id=d.id "
+        "AND mode!='paired_import' ORDER BY created_at DESC, id DESC LIMIT 1) "
+        "WHERE s.project_id=? AND s.status!='removed' ORDER BY s.filename, s.created_at DESC",
+        (project_id,),
+    )
+    references = ctx.db.query_all(
+        "SELECT id, title, md_artifact_id, tex_artifact_id, pdf_artifact_id FROM reference_examples "
+        "WHERE project_id=? ORDER BY title, created_at DESC", (project_id,),
+    )
+    attachments = ctx.db.query_all(
+        "SELECT id, json_extract(meta_json, '$.filename') AS filename FROM artifacts "
+        "WHERE project_id=? AND kind='asset' AND COALESCE(json_extract(meta_json,'$.removed'),0)=0 "
+        "ORDER BY created_at DESC", (project_id,),
+    )
+    labeled_uploads = ctx.db.query_all(
+        "SELECT a.id, a.id AS artifact_id, 'labeled' AS kind, json_extract(a.meta_json, '$.filename') AS filename "
+        "FROM artifacts a WHERE a.project_id=? AND a.kind='dataset' "
+        "AND COALESCE(json_extract(a.meta_json,'$.removed'),0)=0 AND "
+        "(json_extract(a.meta_json,'$.labeled_import')=1 OR EXISTS "
+        "(SELECT 1 FROM training_examples e WHERE e.project_id=a.project_id "
+        "AND json_extract(e.teacher_json,'$.artifact_id')=a.id)) ORDER BY a.created_at DESC",
+        (project_id,),
+    )
+    return {"sources": sources, "references": references, "attachments": attachments, "labeled_uploads": labeled_uploads}
+
+
+class MaterialToRemove(BaseModel):
+    kind: Literal["source", "reference", "attachment", "labeled"]
+    id: str = Field(min_length=1)
+
+
+class MaterialBatchDelete(BaseModel):
+    items: list[MaterialToRemove] = Field(min_length=1)
+
+
+def _remove_material(ctx: AppContext, project_id: str, kind: str, material_id: str) -> None:
+    if kind == "source":
+        row = ctx.db.execute(
+            "UPDATE source_documents SET status='removed' WHERE id=? AND project_id=? AND status!='removed'",
+            (material_id, project_id),
+        )
+    elif kind == "reference":
+        row = ctx.db.execute("DELETE FROM reference_examples WHERE id=? AND project_id=?", (material_id, project_id))
+    elif kind == "attachment":
+        row = ctx.db.execute(
+            "UPDATE artifacts SET meta_json=json_set(meta_json,'$.removed',1) WHERE id=? AND project_id=? "
+            "AND kind='asset' AND COALESCE(json_extract(meta_json,'$.removed'),0)=0",
+            (material_id, project_id),
+        )
+    elif kind == "labeled":
+        row = ctx.db.execute(
+            "UPDATE artifacts SET meta_json=json_set(meta_json,'$.removed',1) "
+            "WHERE id=? AND project_id=? AND kind='dataset' AND COALESCE(json_extract(meta_json,'$.removed'),0)=0 "
+            "AND (json_extract(meta_json,'$.labeled_import')=1 OR EXISTS "
+            "(SELECT 1 FROM training_examples e WHERE e.project_id=artifacts.project_id "
+            "AND json_extract(e.teacher_json,'$.artifact_id')=artifacts.id))",
+            (material_id, project_id),
+        )
+    else:
+        raise HTTPException(status_code=404, detail="未知材料类型")
+    if not row.rowcount:
+        raise HTTPException(status_code=404, detail="材料不存在")
+
+
+@router.delete("/api/projects/{project_id}/materials/{kind}/{material_id}")
+def remove_material(project_id: str, kind: str, material_id: str, ctx: AppContext = Depends(get_ctx)) -> dict:
+    _remove_material(ctx, project_id, kind, material_id)
+    return {"removed": material_id}
+
+
+@router.post("/api/projects/{project_id}/materials/batch-delete")
+def remove_materials(project_id: str, payload: MaterialBatchDelete, ctx: AppContext = Depends(get_ctx)) -> dict:
+    materials = dict.fromkeys((item.kind, item.id) for item in payload.items)
+    with ctx.db.transaction():
+        for kind, material_id in materials:
+            _remove_material(ctx, project_id, kind, material_id)
+    return {"removed_count": len(materials)}
+
+
 # --------------------------------------------------------------------------
 # 文档
 # --------------------------------------------------------------------------
 @router.get("/api/projects/{project_id}/documents")
 def list_documents(project_id: str, ctx: AppContext = Depends(get_ctx)) -> list[dict]:
     docs = ctx.db.query_all(
-        "SELECT * FROM documents WHERE project_id = ? ORDER BY created_at DESC", (project_id,)
+        "SELECT * FROM documents WHERE project_id = ? AND NOT EXISTS "
+        "(SELECT 1 FROM source_documents WHERE id=documents.source_document_id AND status='removed') "
+        "ORDER BY created_at DESC", (project_id,)
     )
     if not docs:
         return []
     revs = ctx.db.query_all(
         "SELECT dr.document_id, dr.revision, dr.blocks_json "
         "FROM document_revisions dr "
-        "INNER JOIN (SELECT document_id, MAX(revision) AS max_rev FROM document_revisions GROUP BY document_id) latest "
-        "ON latest.document_id = dr.document_id AND latest.max_rev = dr.revision"
+        "INNER JOIN (SELECT dr.document_id, MAX(dr.revision) AS max_rev FROM document_revisions dr "
+        "JOIN documents d ON d.id=dr.document_id WHERE d.project_id=? GROUP BY dr.document_id) latest "
+        "ON latest.document_id = dr.document_id AND latest.max_rev = dr.revision",
+        (project_id,),
     )
     rev_map = {r["document_id"]: r for r in revs}
     for doc in docs:

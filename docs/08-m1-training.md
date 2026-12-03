@@ -191,30 +191,11 @@ chat 模式 prompt 只有 3 个 token，格式完全坏掉）。
 
 正式训练需要：真实基座（1.5B 级中文模型）+ CUDA 环境（Windows 侧 RTX 5060 8GB）+ 真实语料。
 
-## 9. 怎么在 Windows 上真的跑一次
+## 9. Windows 训练入口
 
-```powershell
-# 1. 准备环境（一次性）
-pip install torch --index-url https://download.pytorch.org/whl/cu124
-pip install transformers peft accelerate huggingface-hub
+按 [README](../README.md#安装训练依赖) 建立 CUDA 训练环境。准备本地基座目录和冻结快照后，在「训练与模型」填写两个输入，先执行「试跑 3 步」。如需导出，再设置 `export.llama_cpp_dir` 并确认 Ollama 可达。
 
-# 2. 准备基座权重（1.5B 级中文模型）
-huggingface-cli download Qwen/Qwen2.5-1.5B-Instruct --local-dir D:\models\Qwen2.5-1.5B-Instruct
-#   国内可用镜像：set HF_ENDPOINT=https://hf-mirror.com
-
-# 3. 准备 llama.cpp（用于 GGUF 转换与量化）
-git clone https://github.com/ggml-org/llama.cpp
-cd llama.cpp && cmake -B build -DGGML_CUDA=ON && cmake --build build --config Release --target llama-quantize
-
-# 4. 指向配置
-#    config/config.yaml:
-#      export.llama_cpp_dir: "D:/tools/llama.cpp"
-
-# 5. 在 Web 界面「训练与模型」页：选快照 → 填基座路径 → 提交
-#    （或用 API：POST /api/training/runs）
-
-# 6. 训练完成后点「导出」→ 生成 godfather-latex:v003 → 「评测」→ 通过后「设为当前版本」
-```
+实际语料、基座、留出集与发布验收的检查口径见 [训练准备审查](09-training-readiness.md)。
 
 ## 10. 与设计文档的差异
 

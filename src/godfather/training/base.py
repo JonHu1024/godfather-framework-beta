@@ -88,9 +88,10 @@ class PreflightCheck:
     ok: bool
     detail: str = ""
     fatal: bool = True
+    code: str = ""
 
     def to_dict(self) -> dict:
-        return {"name": self.name, "ok": self.ok, "detail": self.detail, "fatal": self.fatal}
+        return asdict(self)
 
 
 @dataclass

@@ -4,41 +4,44 @@ import { refreshPairing } from "./pairing.js";
 import { applySidebarCollapsed, applyTheme, currentProject, setCurrentProject, state } from "./state.js";
 import { clear, h, modal, showError, toast } from "./ui.js";
 import { render as renderDashboard } from "./views/dashboard.js";
-import { render as renderDatasets } from "./views/datasets.js";
-import { render as renderDocuments } from "./views/documents.js";
-import { render as renderGuide } from "./views/guide.js";
-import { render as renderInbox } from "./views/inbox.js";
 import { render as renderMaterials } from "./views/materials.js";
-import { render as renderModelsAccess } from "./views/models_access.js";
-import { render as renderPlugins } from "./views/plugins.js";
-import { render as renderPolicy } from "./views/policy.js";
-import { render as renderQueue } from "./views/queue.js";
-import { render as renderTraining } from "./views/training.js";
+import { render as renderInbox } from "./views/inbox.js";
 import { render as renderWorkbench } from "./views/workbench.js";
+import { render as renderGuide } from "./views/guide.js";
 
+const lazy = (load) => async (state) => (await load()).render(state);
 const ROUTES = {
-  guide: renderGuide,
   dashboard: renderDashboard,
   materials: renderMaterials,
-  documents: renderDocuments,
-  queue: renderQueue,
-  workbench: renderWorkbench,
-  policy: renderPolicy,
-  datasets: renderDatasets,
-  training: renderTraining,
-  models: renderModelsAccess,
-  plugins: renderPlugins,
   inbox: renderInbox,
+  workbench: renderWorkbench,
+  datasets: lazy(() => import("./views/datasets.js")),
+  policy: lazy(() => import("./views/policy.js")),
+  training: lazy(() => import("./views/training.js")),
+  models: lazy(() => import("./views/models_access.js")),
+  plugins: lazy(() => import("./views/plugins.js")),
+  guide: renderGuide,
+  queue: lazy(() => import("./views/queue.js")),
+};
+const PAGE_NAMES = {
+  dashboard: "训练", materials: "材料", inbox: "待决策",
+  datasets: "训练数据版本", policy: "转换规则", training: "模型与评测", models: "模型接入",
+  plugins: "插件管理", guide: "使用说明", queue: "后台任务", workbench: "批注工作台",
 };
 
 let eventSource = null;
 let renderToken = 0;
 let refreshTimer = null;
 
+let mountedView = null;
+let mountedKey = "";
+
 function currentRoute() {
   const hash = (location.hash || "#/dashboard").replace(/^#\/?/, "");
   const name = hash.split("?")[0] || "dashboard";
-  return ROUTES[name] ? name : "dashboard";
+  if (name === "documents") return "materials";
+  if (name === "review") return "workbench";
+  return Object.hasOwn(ROUTES, name) ? name : "dashboard";
 }
 
 function setActiveNav(route) {
@@ -83,18 +86,14 @@ async function refreshGlobalCounts() {
     updateBadges();
     return;
   }
+  const projectId = state.currentProjectId;
   try {
-    const ov = await api.overview(state.currentProjectId);
-    const counts = ov.counts || {};
-    state.navCounts = {
-      jobs: (ov.active_jobs || []).length,
-      annotations: Number(counts.annotations_open || 0),
-      inbox: (ov.open_questions || []).length,
-    };
-    state.activeJobs = ov.active_jobs || [];
+    const counts = await api.activityCounts(projectId);
+    if (state.currentProjectId !== projectId) return;
+    state.navCounts = counts;
     updateBadges();
   } catch {
-    // 忽略后台角标刷新抖动，避免干扰主界面操作
+    // 后台角标刷新不干扰主界面。
   }
 }
 
@@ -113,14 +112,9 @@ function updateProjectBadge() {
 }
 
 async function loadMetadata() {
-  try {
-    const tp = await api.taskpacks();
-    state.taskpacks = tp.taskpacks || [];
-    state.defaultTaskpack = tp.default || "markdown_to_latex";
-  } catch {
-    state.taskpacks = [];
-  }
-  const list = await api.projects();
+  const [taskpacks, list] = await Promise.all([api.taskpacks().catch(() => null), api.projects()]);
+  state.taskpacks = taskpacks?.taskpacks || [];
+  state.defaultTaskpack = taskpacks?.default || "markdown_to_latex";
   state.projects = list;
   const select = document.getElementById("project-select");
   clear(select);
@@ -148,21 +142,34 @@ async function loadMetadata() {
 async function renderCurrent() {
   const token = ++renderToken;
   const route = currentRoute();
+  const key = [state.currentProjectId, route, location.hash.split("?")[1] || ""].join(":");
   setActiveNav(route);
   setDrawerOpen(false);
   const main = document.getElementById("main");
-  main.classList.toggle("is-workbench", route === "workbench");
+  if (key === mountedKey && mountedView?.refresh) {
+    await mountedView.refresh();
+    return;
+  }
   window.dispatchEvent(new CustomEvent("gf:teardown"));
-  clear(main).append(h("div", { class: "loading" }, "正在渲染…"));
+  const changingPage = key !== mountedKey;
+  mountedKey = key;
+  mountedView = null;
   try {
-    const container = await ROUTES[route](state);
-    if (token !== renderToken) return;
+    const view = ROUTES[route](state);
+    if (typeof view?.then === "function") {
+      if (changingPage) clear(main).append(h("div", { class: "page-head" }, h("h1", {}, PAGE_NAMES[route])));
+      main.setAttribute("aria-busy", "true");
+    }
+    const container = typeof view?.then === "function" ? await view : view;
+    if (token !== renderToken || !container) return;
+    mountedView = container;
     clear(main).append(container);
-    refreshGlobalCounts();
   } catch (error) {
     if (token !== renderToken) return;
     showError(error);
-    clear(main).append(h("div", { class: "alert danger" }, `页面加载失败：${error.message}`));
+    main.append(h("div", { class: "alert danger" }, error.message));
+  } finally {
+    if (token === renderToken) main.removeAttribute("aria-busy");
   }
 }
 
@@ -189,7 +196,10 @@ function openNewProjectModal() {
   const taskSelect = h(
     "select",
     { style: { width: "100%" }, "data-testid": "new-project-taskpack" },
-    packs.map((t) => h("option", { value: t.id, selected: t.id === state.defaultTaskpack }, `${t.name} (${t.id})`))
+    packs.map((t) => h("option", {
+      value: t.id,
+      selected: t.id === (packs.some((pack) => pack.id === "general_sft") ? "general_sft" : state.defaultTaskpack),
+    }, t.id === "general_sft" ? "通用微调（问答、分类、抽取）" : t.name))
   );
   const descBox = h("div", { class: "subcard muted", style: { fontSize: "12.5px" } });
   const syncPackDesc = () => {
@@ -211,8 +221,8 @@ function openNewProjectModal() {
       "div",
       { class: "stack" },
       h("label", { class: "stack" }, h("span", { class: "muted" }, "项目名称 *"), nameInput),
-      h("label", { class: "stack" }, h("span", { class: "muted" }, "挂载 Cordis 任务包 (TaskPack) *"), taskSelect, descBox),
-      h("label", { class: "stack" }, h("span", { class: "muted" }, "项目描述"), noteInput)
+      h("label", { class: "stack" }, h("span", { class: "muted" }, "训练目标"), taskSelect, descBox),
+      h("details", {}, h("summary", {}, "添加项目描述"), noteInput)
     ),
     okText: "创建并进入",
     onOk: async () => {
@@ -232,7 +242,8 @@ function openNewProjectModal() {
       updateProjectBadge();
       toast(`已创建项目「${name}」`, "ok");
       connectEvents();
-      await renderCurrent();
+      if (currentRoute() === "dashboard") await renderCurrent();
+      else location.hash = "#/dashboard";
     },
   });
 }
@@ -296,7 +307,8 @@ function connectEvents() {
     eventSource = null;
   }
   const connEl = document.getElementById("conn-status");
-  const qs = new URLSearchParams({ project_id: state.currentProjectId || "" });
+  const qs = new URLSearchParams({ project_id: state.currentProjectId || "", live: "true" });
+  refreshGlobalCounts();
   const header = pairingHeader();
   const token = header["x-godfather-session"] || header["x-godfather-pairing"] || "";
   if (token) qs.set("session", token);
@@ -314,23 +326,18 @@ function connectEvents() {
       connEl.className = "pill pill-warn";
     }
   };
-  eventSource.addEventListener("job", (ev) => {
+  eventSource.addEventListener("progress", (ev) => {
     try {
       const payload = JSON.parse(ev.data);
       state.events.unshift(payload);
       if (state.events.length > 150) state.events.length = 150;
       window.dispatchEvent(new CustomEvent("gf:event", { detail: payload }));
 
-      if (payload.stage === "done" || payload.stage === "failed" || payload.stage === "queued") {
+      if (["succeeded", "failed", "queued", "cancelled", "paused_budget", "paused_resource", "waiting_user"].includes(payload.stage)) {
         clearTimeout(refreshTimer);
         refreshTimer = setTimeout(() => {
           refreshGlobalCounts();
         }, 250);
-      }
-      if (payload.stage === "done") {
-        toast(payload.message || "后台任务已完成", "ok");
-      } else if (payload.stage === "failed") {
-        toast(payload.message || "任务执行失败", "error");
       }
     } catch {
       // ignore malformed SSE frame
@@ -372,10 +379,11 @@ function bindGlobalUi() {
   document.getElementById("btn-new-project").addEventListener("click", openNewProjectModal);
   document.getElementById("btn-preflight").addEventListener("click", openPreflightModal);
   document.getElementById("btn-active-jobs-pill")?.addEventListener("click", () => {
-    location.hash = "#/queue";
+    location.hash = "#/dashboard";
   });
 
   window.addEventListener("hashchange", renderCurrent);
+  window.addEventListener("gf:counts", refreshGlobalCounts);
   window.addEventListener("gf:refresh", async (ev) => {
     const requestedRoute = ev?.detail?.route;
     if (requestedRoute && requestedRoute !== currentRoute()) {

@@ -89,6 +89,23 @@ export async function req(path, { method = "GET", body = null, raw = false } = {
   return response.json();
 }
 
+const projectReads = new Map();
+const projectPath = (projectId, resource) => `/api/projects/${encodeURIComponent(projectId)}/${resource}`;
+const projectReadKey = (projectId, resource) => JSON.stringify([pairing.token, projectId, resource]);
+
+export function cachedProjectData(projectId, resource) {
+  return projectReads.get(projectReadKey(projectId, resource));
+}
+
+async function readProjectData(projectId, resource) {
+  const key = projectReadKey(projectId, resource);
+  const data = await req(projectPath(projectId, resource));
+  projectReads.delete(key);
+  projectReads.set(key, data);
+  if (projectReads.size > 48) projectReads.delete(projectReads.keys().next().value);
+  return data;
+}
+
 export const pairingInfo = (projectId = "") =>
   req(`/api/system/pairing${projectId ? `?project_id=${encodeURIComponent(projectId)}` : ""}`);
 
@@ -143,17 +160,25 @@ export const api = {
   updateProject: (id, payload) => req(`/api/projects/${id}`, { method: "PATCH", body: payload }),
   deleteProject: (id) => req(`/api/projects/${id}`, { method: "DELETE" }),
   overview: (id) => req(`/api/projects/${id}/overview`),
+  activityCounts: (id) => req(`/api/projects/${id}/activity-counts`),
 
   // 材料与文档
   materials: (id) => req(`/api/projects/${id}/materials`),
+  materialTree: (id) => readProjectData(id, "material-tree"),
+  removeMaterial: (id, kind, materialId) => req(`/api/projects/${id}/materials/${kind}/${materialId}`, { method: "DELETE" }),
+  removeMaterials: (id, items) => req(`/api/projects/${id}/materials/batch-delete`, { method: "POST", body: { items } }),
   uploadMaterial: (id, formData) => req(`/api/projects/${id}/materials`, { method: "POST", body: formData }),
   documents: (id) => req(`/api/projects/${id}/documents`),
   documentDetail: (id) => req(`/api/documents/${id}`),
 
   // 生成与队列
   startGeneration: (id, payload) => req(`/api/projects/${id}/generations`, { method: "POST", body: payload }),
+  startGenerationBatch: (id, payload) => req(`/api/projects/${id}/generations/batch`, { method: "POST", body: payload }),
   generations: (id) => req(`/api/projects/${id}/generations`),
   generationDetail: (id) => req(`/api/generations/${id}`),
+  generationReview: (id) => req(`/api/generations/${encodeURIComponent(id)}/review`),
+  reviewItems: (id) => readProjectData(id, "review-items"),
+  artifactText: async (id) => (await req(`/api/artifacts/${encodeURIComponent(id)}/content`, { raw: true })).text(),
   jobs: (id, status = "") => req(`/api/projects/${id}/jobs${status ? `?status=${status}` : ""}`),
   jobDetail: (id) => req(`/api/jobs/${id}`),
   cancelJob: (id) => req(`/api/jobs/${id}/cancel`, { method: "POST" }),
@@ -194,6 +219,11 @@ export const api = {
       body: { example_ids: exampleIds, status },
     }),
   snapshots: (projectId) => req(`/api/projects/${projectId}/datasets/snapshots`),
+  importLabeledDataset: (projectId, file) => {
+    const body = new FormData();
+    body.append("file", file);
+    return req(`/api/projects/${encodeURIComponent(projectId)}/datasets/labeled`, { method: "POST", body });
+  },
   previewSnapshot: (projectId, payload) =>
     req(`/api/projects/${projectId}/datasets/snapshots/preview`, { method: "POST", body: payload }),
   createSnapshot: (projectId, payload) =>
@@ -204,14 +234,20 @@ export const api = {
     req(`/api/projects/${projectId}/datasets/import`, { method: "POST", body: { payload } }),
 
   // 问题收件箱与事件
-  questions: (projectId) => req(`/api/projects/${projectId}/questions`),
+  questions: (projectId) => readProjectData(projectId, "questions"),
   answerQuestion: (id, answer) => req(`/api/questions/${id}/answer`, { method: "POST", body: answer }),
   eventsHistory: (projectId = "", limit = 100) =>
     req(`/api/events/history?project_id=${encodeURIComponent(projectId)}&limit=${limit}`),
 
   // M1 训练 / 导出 / 评测 / 模型版本
+  rounds: (id) => readProjectData(id, "rounds"),
+  startRound: (id, payload) => req(`/api/projects/${id}/rounds`, { method: "POST", body: payload }),
+  cancelRound: (id, jobId) => req(`/api/projects/${id}/rounds/${jobId}/cancel`, { method: "POST" }),
+  retryFeedback: (id, runId) => req(`/api/projects/${id}/rounds/${runId}/feedback`, { method: "POST" }),
   trainingBackends: () => req("/api/training/backends"),
   trainingResources: () => req("/api/training/resources"),
+  preflightTrainingRun: (projectId, payload) =>
+    req(`/api/training/preflight?project_id=${encodeURIComponent(projectId)}`, { method: "POST", body: payload }),
   trainingRuns: (projectId) => req(`/api/training/runs?project_id=${encodeURIComponent(projectId)}`),
   trainingRunDetail: (runId) => req(`/api/training/runs/${runId}`),
   startTrainingRun: (projectId, payload) =>

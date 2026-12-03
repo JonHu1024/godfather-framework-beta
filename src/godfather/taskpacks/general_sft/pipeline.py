@@ -7,15 +7,74 @@ import json
 import re
 from typing import Any
 
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
 from ...context import AppContext
 from ...jobs import STATUS_PAUSED_BUDGET, JobContext, JobPaused
 from ...providers.base import ProviderRequest, strip_thinking
-from ...util import canonical_json, new_id, now_iso
+from ...util import canonical_json, new_id, now_iso, sha256_text
 
 DEFAULT_SFT_SYSTEM_PROMPT = (
     "你是一个专业且严谨的本地微调助手。请严格遵循用户指令与项目约束规则作答，"
     "输出清晰准确的结果，不要编造输入中不存在的事实。"
 )
+
+
+class LabeledExample(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    instruction: str = Field(min_length=1)
+    output: str = Field(min_length=1)
+    input: str = ""
+    system: str = ""
+    source_group_id: str = ""
+
+
+def import_labeled_jsonl(ctx: AppContext, project_id: str, data: bytes, filename: str) -> dict:
+    """把调用方已审核的单轮指令与回答导入为已接纳样本。"""
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise ValueError("请上传 UTF-8 编码的 JSONL") from exc
+    examples = []
+    for line_number, line in enumerate(io.StringIO(text), 1):
+        if not line.strip():
+            continue
+        try:
+            examples.append(LabeledExample.model_validate_json(line))
+        except ValidationError as exc:
+            location = ".".join(str(part) for part in exc.errors()[0]["loc"])
+            detail = f"请检查字段 {location}" if location else "需要一个合法的 JSON 对象"
+            raise ValueError(f"第 {line_number} 行：{detail}。每行需要非空 instruction 和 output。") from exc
+    if not examples:
+        raise ValueError("未找到样本。请提供每行一个 JSON 对象的 JSONL 文件。")
+
+    policy_version = ctx.policy_for(project_id).version
+    now = now_iso()
+    inserted = 0
+    with ctx.db.transaction() as conn:
+        artifact = ctx.store.put_bytes(
+            project_id, "dataset", data, media_type="application/jsonl",
+            meta={"filename": filename, "kind": "dataset", "labeled_import": True, "removed": False},
+        )
+        for example in examples:
+            prompt = f"{example.instruction}\n\n{example.input}" if example.input else example.instruction
+            source_group = example.source_group_id or sha256_text(prompt)
+            inputs = canonical_json({"system": example.system or DEFAULT_SFT_SYSTEM_PROMPT, "prompt": prompt})
+            target = canonical_json({"text": example.output})
+            digest = sha256_text(canonical_json([project_id, source_group, inputs, target]))
+            example_id = "ex_" + digest.removeprefix("sha256:")
+            cursor = conn.execute(
+                "INSERT INTO training_examples "
+                "(id, project_id, task_type, source_group_id, source_revision, input_payload_json, "
+                "target_payload_json, teacher_json, policy_version, prompt_version, label_origin, status, created_at, updated_at) "
+                "VALUES (?, ?, 'general_sft', ?, ?, ?, ?, ?, ?, 'sft-prompt-001', 'manual_import', 'accepted', ?, ?) "
+                "ON CONFLICT(id) DO NOTHING",
+                (example_id, project_id, source_group, artifact["revision"], inputs, target,
+                 canonical_json({"provider": "manual_import", "artifact_id": artifact["id"]}), policy_version, now, now),
+            )
+            inserted += cursor.rowcount
+    return {"added": inserted, "duplicates": len(examples) - inserted, "artifact_id": artifact["id"]}
 
 
 def parse_sft_source_items(raw_text: str, filename: str = "") -> list[dict[str, Any]]:

@@ -54,11 +54,13 @@ def main() -> int:
     dtype = torch.float16 if torch.cuda.is_available() else torch.float32
     emit({"event": "log", "message": f"加载基座 {base_model}"})
     try:
-        load_kwargs = {**_dtype_kwargs(dtype), "low_cpu_mem_usage": True, "trust_remote_code": True}
+        load_kwargs = {
+            **_dtype_kwargs(dtype), "low_cpu_mem_usage": True, "trust_remote_code": False, "use_safetensors": True,
+        }
         if base_revision:
             load_kwargs["revision"] = base_revision
         model = AutoModelForCausalLM.from_pretrained(base_model, **load_kwargs)
-        tokenizer = AutoTokenizer.from_pretrained(base_model, trust_remote_code=True)
+        tokenizer = AutoTokenizer.from_pretrained(base_model, trust_remote_code=False)
     except Exception as exc:
         emit({"event": "fatal", "message": f"加载基座失败：{exc}"})
         return 3

@@ -55,6 +55,11 @@ CREATE TABLE IF NOT EXISTS source_documents (
 );
 CREATE INDEX IF NOT EXISTS idx_src_project ON source_documents(project_id);
 
+CREATE TABLE IF NOT EXISTS material_targets (
+    source_id TEXT PRIMARY KEY REFERENCES source_documents(id) ON DELETE CASCADE,
+    tex_artifact_id TEXT NOT NULL REFERENCES artifacts(id) ON DELETE CASCADE
+);
+
 -- 参考案例（md/tex/pdf 三元组或子集） ---------------------------------
 CREATE TABLE IF NOT EXISTS reference_examples (
     id TEXT PRIMARY KEY,

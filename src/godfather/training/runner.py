@@ -175,9 +175,10 @@ def run_training(
 
     # ---- 资源锁 ----
     owner = f"training:{run_id}"
-    should_stop = (
-        ctx.db.query_one("SELECT status FROM jobs WHERE id = ?", (job.job_id,)) or {}
-    ).get("status") == "cancelled"
+    def is_cancelled() -> bool:
+        row = ctx.db.query_one("SELECT status FROM jobs WHERE id = ?", (job.job_id,))
+        return bool(row and row["status"] == "cancelled")
+
     acquired = resources.wait_for_resource(
         ctx.db,
         resources.GPU_RESOURCE,
@@ -189,11 +190,9 @@ def run_training(
             stage="resource", message="等待 GPU 资源（其它训练或推理占用中）", level="warning"
         ),
         # 等待锁期间也要能取消
-        should_cancel=lambda: (
-            ctx.db.query_one("SELECT status FROM jobs WHERE id = ?", (job.job_id,)) or {}
-        ).get("status") == "cancelled",
+        should_cancel=is_cancelled,
     )
-    if not acquired and should_stop:
+    if not acquired and is_cancelled():
         # 是被取消而不是等锁超时：如实记成 cancelled
         ctx.db.update(
             "training_runs",
@@ -283,6 +282,9 @@ def run_training(
                 metrics.update(parsed["metrics"])
             if parsed and (now - last_emit > 0.5 or parsed.get("level") == "error"):
                 last_emit = now
+                step_metrics = parsed.get("metrics") or {}
+                if step_metrics.get("step") is not None and step_metrics.get("total_steps"):
+                    job.progress(step_metrics["step"], step_metrics["total_steps"], "train", parsed.get("message", ""))
                 job.emit_event(
                     stage="train",
                     message=parsed.get("message", line)[:500],

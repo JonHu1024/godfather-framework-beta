@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 import time
 
@@ -76,9 +77,9 @@ def main(argv: list[str] | None = None) -> int:
     # 默认 serve
     import uvicorn
 
-    host = args.host or settings.server.host
-    port = args.port or settings.server.port
-    if args.lan or settings.server.lan_bind:
+    host = getattr(args, "host", None) or settings.server.host
+    port = getattr(args, "port", None) or settings.server.port
+    if getattr(args, "lan", False) or settings.server.lan_bind:
         host = settings.server.lan_host
         # 监听局域网时必须启用配对凭证，否则同网段任意设备都能读写项目
         settings.server.lan_bind = True
@@ -91,6 +92,10 @@ def main(argv: list[str] | None = None) -> int:
         print("局域网访问已开启：手机需要输入**对应项目**的配对码（网页右上角可查看/更换）")
         print("  配对码是按项目签发的：拿到哪个项目的码，就只能访问那个项目")
     if getattr(args, "reload", False):
+        # Uvicorn 的重载子进程会重新加载设置，需要继承实际的监听和配对状态。
+        os.environ["GODFATHER_HOST"] = host
+        os.environ["GODFATHER_PORT"] = str(port)
+        os.environ["GODFATHER_LAN_BIND"] = "1" if settings.server.lan_bind else "0"
         uvicorn.run(
             "godfather.app:get_app",
             factory=True,

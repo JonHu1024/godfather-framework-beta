@@ -343,8 +343,8 @@ def run_generation(
     # 重试时复用同一个 generation 行：否则每次重试都多出一行，
     # 而且第一次那行永远停在 running（界面里看起来像"还在跑"）。
     existing = ctx.db.query_one(
-        "SELECT * FROM generations WHERE job_id = ? ORDER BY created_at ASC LIMIT 1",
-        (job.job_id,),
+        "SELECT * FROM generations WHERE job_id = ? AND document_id = ? ORDER BY created_at ASC LIMIT 1",
+        (job.job_id, document_id),
     )
     generation_id = existing["id"] if existing else new_id("gen")
     if existing:
@@ -1366,7 +1366,7 @@ def _record_training_example(
     tex_artifact_id = generation.get("tex_artifact_id") or ""
     if not tex_artifact_id:
         return
-    tex_text = ctx.store.read_text(tex_artifact_id)
+    tex_text = ctx.store.read_text(tex_artifact_id, encoding="utf-8-sig")
     # 训练输入用**原始 Markdown**（保留 $$ 定界符与代码围栏）：
     # 块拼接会把公式定界符、代码围栏都丢掉 ——
     # 模型学到的输入格式与用户实际持有的 Markdown 不一致。

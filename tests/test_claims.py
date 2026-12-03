@@ -176,11 +176,17 @@ def test_claim_line_maps_are_kept_per_generation():
     assert '"line_maps"' in source
 
 
-def test_claim_upload_limit_is_checked_while_streaming():
+def test_claim_upload_limit_is_checked_while_streaming(client, settings, project):
     """上传要分块读并累计（整块读进内存挡不住 OOM）。"""
-    source = read("api/projects.py")
-    assert "await file.read(1024 * 1024)" in source
-    assert "total > max_bytes" in source
+    limit = 1024 * 1024 + 50
+    settings.storage.max_upload_bytes = limit
+    response = client.post(
+        f"/api/projects/{project}/materials",
+        data={"kind": "markdown"},
+        files={"file": ("oversize.md", b"a" * (limit + 1))},
+    )
+    assert response.status_code == 413
+    assert client.get(f"/api/projects/{project}/material-tree").json()["sources"] == []
 
 
 def test_claim_revision_reuses_generation_row():

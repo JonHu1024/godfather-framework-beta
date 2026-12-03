@@ -53,48 +53,69 @@ class LocalBackend(TrainingBackend):
             executable=executable,
             version=f"torch {versions.get('torch', '?')} / transformers {versions.get('transformers', '?')} / peft {versions.get('peft', '?')}",
             notes=(
-                "无 CUDA 时仍可训练，但速度很慢；4bit 会自动降级并在日志中说明"
+                "未检测到 CUDA。可关闭 4bit 后执行 CPU 试跑。"
                 if device == "cpu"
-                else "检测到 CUDA，可使用 QLoRA（4bit）"
+                else "检测到 CUDA。提交前请检查 4bit 依赖与基座文件。"
             ),
         )
 
     def preflight(self, config: TrainingConfig) -> list[PreflightCheck]:
         checks: list[PreflightCheck] = []
-        caps = self.capabilities()
-        checks.append(
-            PreflightCheck(
-                name="训练依赖",
-                ok=caps.available,
-                detail=caps.version if caps.available else "缺少 torch / transformers，请先 pip install",
-            )
-        )
+        required = ["torch", "transformers", "accelerate"]
+        if config.use_lora:
+            required.append("peft")
+        dependencies = {}
+        for name in required:
+            try:
+                dependencies[name] = __import__(name)
+            except Exception as exc:
+                checks.append(PreflightCheck(
+                    f"训练依赖 {name}", False, f"{exc}。请按 README 安装训练环境。",
+                    code=f"dependency.{name}",
+                ))
+        if len(dependencies) == len(required):
+            versions = " / ".join(f"{name} {getattr(module, '__version__', '?')}" for name, module in dependencies.items())
+            checks.append(PreflightCheck("训练依赖", True, versions, code="dependencies"))
+
         base = Path(config.base_model) if config.base_model else None
-        if base is None or not base.exists():
-            checks.append(
-                PreflightCheck(name="基座模型", ok=False, detail=f"目录不存在：{config.base_model or '(未指定)'}")
-            )
+        if base is None or not base.is_dir():
+            checks.append(PreflightCheck(
+                "基座模型", False, f"目录不存在：{config.base_model or '（未指定）'}", code="base_model",
+            ))
         else:
-            checks.append(
-                PreflightCheck(name="基座模型", ok=True, detail=str(base))
-            )
-        if config.load_in_4bit and caps.device != "cuda":
-            checks.append(
-                PreflightCheck(
-                    name="4bit 量化",
-                    ok=True,
-                    detail="当前无 CUDA，4bit 会降级为普通精度训练（已记录）",
-                    fatal=False,
-                )
-            )
-        checks.append(
-            PreflightCheck(
-                name="显存",
-                ok=True,
-                detail=f"设备 {caps.device}；训练与推理会串行调度",
-                fatal=False,
-            )
-        )
+            has_model = (base / "config.json").is_file() and any(base.glob("*.safetensors"))
+            checks.append(PreflightCheck(
+                "基座模型", has_model,
+                str(base) if has_model else "目录须包含 config.json 与 safetensors 权重。",
+                code="base_model",
+            ))
+
+        torch = dependencies.get("torch")
+        cuda_available = torch is not None and torch.cuda.is_available()
+        wants_cuda = config.device == "cuda" or config.load_in_4bit
+        uses_cuda = cuda_available and config.device != "cpu"
+        checks.append(PreflightCheck(
+            "训练设备", not wants_cuda or uses_cuda,
+            torch.cuda.get_device_name(0) if uses_cuda else (
+                "4bit 或显式 CUDA 需要可用的 NVIDIA CUDA。请安装与显卡兼容的 PyTorch，CPU 试跑需关闭 4bit。"
+                if wants_cuda else "CPU"
+            ),
+            code="device",
+        ))
+        if config.load_in_4bit and not config.use_lora:
+            checks.append(PreflightCheck("4bit 与 LoRA", False, "4bit 训练需要启用 LoRA。", code="qlora.lora"))
+        if config.load_in_4bit and uses_cuda:
+            try:
+                from bitsandbytes.cextension import lib
+
+                if not getattr(lib, "compiled_with_cuda", False):
+                    raise RuntimeError("bitsandbytes 的 CUDA 库未加载")
+            except Exception as exc:
+                checks.append(PreflightCheck(
+                    "4bit 依赖", False, f"{exc}。请安装匹配的 bitsandbytes。", code="qlora.bitsandbytes",
+                ))
+            else:
+                checks.append(PreflightCheck("4bit 依赖", True, code="qlora.bitsandbytes"))
         return checks
 
     def build_command(
@@ -166,7 +187,7 @@ class LlamaFactoryBackend(TrainingBackend):
             available=bool(executable),
             description=self.description,
             supports_qlora=True,
-            supports_resume=True,
+            supports_resume=False,
             device="external",
             executable=executable,
             version=version,
@@ -207,7 +228,7 @@ class LlamaFactoryBackend(TrainingBackend):
             "cutoff_len": config.max_seq_length,
             "overwrite_cache": True,
             "preprocessing_num_workers": 4,
-            "output_dir": str(output_dir),
+            "output_dir": str(output_dir / "adapter"),
             "logging_steps": config.logging_steps,
             "save_steps": config.save_steps,
             "plot_loss": True,
@@ -216,6 +237,7 @@ class LlamaFactoryBackend(TrainingBackend):
             "gradient_accumulation_steps": config.gradient_accumulation_steps,
             "learning_rate": config.learning_rate,
             "num_train_epochs": config.num_train_epochs,
+            "max_steps": config.max_steps,
             "warmup_ratio": config.warmup_ratio,
             "lr_scheduler_type": config.lr_scheduler_type,
             "weight_decay": config.weight_decay,
@@ -223,6 +245,7 @@ class LlamaFactoryBackend(TrainingBackend):
             "bf16": False,
             "fp16": False,
             "report_to": "none",
+            "trust_remote_code": False,
         }
         if config.use_lora:
             payload.update(
@@ -248,6 +271,7 @@ class LlamaFactoryBackend(TrainingBackend):
         output_dir: Path,
         config_path: Path,
     ) -> list[str]:
+        config_path = config_path.with_suffix(".yaml")
         self.write_backend_config(config, config_path, dataset_dir, output_dir)
         executable = self._executable()
         if not executable:

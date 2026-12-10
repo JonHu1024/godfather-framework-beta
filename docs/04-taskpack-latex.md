@@ -107,7 +107,7 @@ flowchart LR
 
 ### 3. Windows 本地 CUDA 微调与 `llama.cpp` 导出
 
-1. **安装顺序不能反**：先按显卡驱动装好 CUDA 版 PyTorch（例如 RTX 50 系列用 `cu128` 源装 `torch==2.7.1`），再执行 `uv pip install -e ".[train,qlora]"`。
+1. **选择匹配的 PyTorch 构建**。Python 3.15 需要 PyTorch 2.15 或更新版本。Windows RTX 50 系列的 CUDA 安装命令见 [安装本地训练依赖](../README.md#2-安装本地训练依赖)。
 2. **子进程编码与 Socket 修复**：`TrainingBackend.env_for_run()` 会强制注入 `PYTHONUTF8=1`，并透传 `SystemRoot`、`WINDIR`、`COMSPEC`、`USERPROFILE`、`TEMP`、`CUDA_VISIBLE_DEVICES`，避免 `import torch` 报 `WinError 10106` 或中文 JSONL 读取编码错误。
 3. **`llama.cpp` 导出路径**：在网页 **「设置 → 模型接入」** 或 `config.yaml` 中将 `export.llama_cpp_dir` 指向包含 `convert_hf_to_gguf.py` 的仓库根目录，程序会自动在根目录与 `build\bin\Release\` 等常见 CMake 子目录查找 `llama-quantize.exe`。
 

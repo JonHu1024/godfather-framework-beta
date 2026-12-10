@@ -25,10 +25,10 @@ Godfather 是一个**本地小模型微调工作台**。你不用自己拼一堆
 
 ### 1. 基础运行（数据整理、规则转换、批注工作台）
 
-需要 **Python 3.10–3.13**（推荐 Windows PowerShell 配合 `uv` 与 Python 3.13）：
+支持 **Python 3.10–3.15**。新安装建议使用标准版 Python 3.15 和最新版 `uv`。以下命令适用于 Windows PowerShell。
 
 ```powershell
-uv venv --python 3.13
+uv venv --python 3.15
 uv pip install -e .
 .\.venv\Scripts\python.exe -m godfather serve
 ```
@@ -51,16 +51,16 @@ $env:GODFATHER_DATA_DIR = "D:\my_gf_data"; .\.venv\Scripts\python.exe -m godfath
 .\.venv\Scripts\python.exe -m godfather preflight
 ```
 
-### 2. 安装本地训练依赖（需要显卡跑 QLoRA 时再装）
+### 2. 安装本地训练依赖
 
-本地微调需要 `torch`、`transformers`、`peft`、`accelerate`，NVIDIA 4bit QLoRA 还需要 `bitsandbytes`。**请先安装与本机显卡驱动匹配的 CUDA 版 PyTorch，再装框架训练依赖**：
+本地微调需要 PyTorch、Transformers、PEFT 和 Accelerate。**Python 3.15 需要 PyTorch 2.15 或更新版本**。NVIDIA 4bit QLoRA 还需要 bitsandbytes。以下示例适用于 Python 3.15、Windows RTX 50 系列和支持 CUDA 13.2 的驱动。
 
 ```powershell
-# 例如 Windows RTX 50 系列可使用 CUDA 12.8 官方源：
-uv pip install --index https://download.pytorch.org/whl/cu128 "torch==2.7.1"
-uv pip install -e ".[train,qlora]"
+uv pip install --torch-backend cu132 "torch==2.15.0+cu132" -e ".[train,qlora]"
 .\.venv\Scripts\python.exe -c "import torch; print(torch.__version__, torch.cuda.is_available())"
 ```
+
+只用 CPU 时，运行 `uv pip install --torch-backend cpu -e ".[train]"`，再在「训练设置」选择「CPU · LoRA」。GPU 用户可按系统和驱动选择 CUDA 构建。[PyTorch 安装选项](https://pytorch.org/get-started/locally/)
 
 补充工具按需安装：
 

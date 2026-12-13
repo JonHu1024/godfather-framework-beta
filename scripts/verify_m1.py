@@ -2,7 +2,7 @@
 """M1 端到端验证：训练 → 导出 GGUF/Ollama → 评测 → 切换版本。
 
 用法（建议在能访问 GPU 的机器上跑，例如 Windows）：
-    python scripts/verify_m1.py --base-model D:/models/Qwen2.5-1.5B-Instruct
+    python scripts/verify_m1.py --base-model D:/models/Qwen2.5-1.5B-Instruct --skip-export
     python scripts/verify_m1.py --base-model D:/models/... --device cuda --epochs 1 --max-steps 20
 
 脚本不做任何 mock：
@@ -25,7 +25,7 @@ from godfather.training import models as model_registry
 from godfather.training.base import TrainingConfig
 from godfather.training.evaluate import evaluate_models
 from godfather.training.export import export_run
-from godfather.training.runner import run_training
+from godfather.training.runner import run_training, start_run
 from godfather.util import canonical_json, new_id, now_iso
 
 
@@ -33,8 +33,11 @@ class FakeJob:
     """把任务事件直接打印出来（验证脚本用）。"""
 
     def __init__(self, project_id: str):
-        self.job_id = "verify-m1"
+        self.job_id = new_id("verify-m1")
         self.project_id = project_id
+
+    def progress(self, done: int, total: int, stage: str, message: str = "") -> None:
+        print(f"  [{stage}] {done}/{total} {message}", flush=True)
 
     def emit_event(self, **kwargs) -> None:
         message = kwargs.get("message", "")
@@ -94,8 +97,8 @@ def seed_examples(ctx, project_id: str, count: int = 8) -> None:
                 "reference_ids_json": "[]",
                 "annotation_ids_json": "[]",
                 # 脚本自己造的样例没有经过任何人工复核：
-            # 标成 human_reviewed_teacher 会让训练 manifest 的来源分布失真。
-            "label_origin": "rule_synthesized",
+                # 标成 human_reviewed_teacher 会让训练 manifest 的来源分布失真。
+                "label_origin": "rule_synthesized",
                 "validation_report_id": None,
                 "status": "accepted",
                 "split": split,
@@ -134,17 +137,18 @@ def main() -> int:
         action="store_true",
         help="即使候选劣于基线也激活为当前版本（默认不激活）",
     )
-    parser.add_argument("--seed-examples", action="store_true", help="写入示例样本（否则用已有数据）")
+    # 兼容旧命令。每次均建立独立的验证项目，不能误用用户的训练数据。
+    parser.add_argument("--seed-examples", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
 
     settings = load_settings()
-    settings.storage.data_dir = args.data_dir
+    settings.storage.data_dir = str(Path(args.data_dir).resolve())
+    if Path(args.base_model).is_dir():
+        args.base_model = str(Path(args.base_model).resolve())
     settings.ensure_dirs()
     ctx = AppContext.create(settings)
 
-    # 项目 id 带时间戳：不要复用固定 id（会级联删掉上一次的运行记录，
-    # 让"验证脚本"破坏历史数据）
-    project_id = f"prj-verify-m1-{now_iso()[:19].replace(':', '').replace('-', '')}"
+    project_id = new_id("prj-verify-m1")
     ctx.db.insert(
         "projects",
         {
@@ -165,9 +169,8 @@ def main() -> int:
     for capability in backend_registry.list_backends():
         flag = "可用" if capability["available"] else "不可用"
         print(f"  {capability['name']:<14} {flag:<6} device={capability['device']:<8} {capability['version']}")
-    if args.seed_examples:
-        seed_examples(ctx, project_id)
-        print(f"  已写入示例样本：{ctx.db.scalar('SELECT COUNT(*) FROM training_examples WHERE project_id=?', (project_id,))} 条")
+    seed_examples(ctx, project_id)
+    print(f"  已写入示例样本：{ctx.db.scalar('SELECT COUNT(*) FROM training_examples WHERE project_id=?', (project_id,))} 条")
 
     from godfather.datasets import build_snapshot
 
@@ -189,28 +192,11 @@ def main() -> int:
         load_in_4bit=not args.no_4bit,
         logging_steps=1,
         save_steps=1000,
-        output_dir=str(settings.data_dir / "training" / "verify-m1"),
     )
 
     print("\n== 训练 ==")
-    run_id = new_id("run")
-    ctx.db.insert(
-        "training_runs",
-        {
-            "id": run_id,
-            "project_id": project_id,
-            "dataset_snapshot_id": snapshot.id,
-            "backend": args.backend,
-            "base_model": args.base_model,
-            "base_revision": "",
-            "params_json": canonical_json(config.to_dict()),
-            "status": "queued",
-            "log_path": "",
-            "metrics_json": "{}",
-            "created_at": now_iso(),
-            "updated_at": now_iso(),
-        },
-    )
+    run_id = start_run(ctx, project_id, config)["run_id"]
+    print(f"  本次验证目录：{config.output_dir}")
     job = FakeJob(project_id)
     try:
         result = run_training(ctx, job, project_id=project_id, config=config, run_id=run_id)
@@ -237,6 +223,10 @@ def main() -> int:
     steps = int(metrics.get("global_step") or 0)
     if steps <= 0:
         problems.append(f"训练步数为 0（global_step={metrics.get('global_step')!r}）")
+    elif args.max_steps > 0 and steps != args.max_steps:
+        problems.append(f"实际步数 {steps} 与指定的 {args.max_steps} 不一致")
+    if args.device == "cuda" and metrics.get("device") != "cuda":
+        problems.append("指定了 CUDA，但未能验证实际使用了 GPU")
     if problems:
         print("\n✗ 训练结果不成立：")
         for item in problems:

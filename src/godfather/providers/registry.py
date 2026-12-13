@@ -138,17 +138,18 @@ class TeacherService:
 
         # 缓存键要带上**权重摘要**：同一个 tag 重新 pull 过之后，
         # 权重变了 → 旧缓存必须失效（否则训练样本里混着另一份权重的答案）。
+        effective_model = model or request.metadata.get("model") or getattr(provider, "default_model", "") or ""
         model_digest = ""
         getter = getattr(provider, "model_digest", None)
         if callable(getter):
             try:
-                model_digest = getter(model or request.metadata.get("model", "") or "")
+                model_digest = getter(effective_model)
             except Exception:  # noqa: BLE001
                 model_digest = ""
 
         key = cache_key(
             provider=provider_name,
-            model=model or request.metadata.get("model", ""),
+            model=effective_model,
             prompt=request.prompt,
             system=request.system,
             policy_version=policy_version,
@@ -157,7 +158,12 @@ class TeacherService:
             validator_version=validator_version,
             project_id=project_id,
             model_digest=model_digest,
-            extra=request.metadata.get("cache_extra"),
+            extra={
+                "endpoint": getattr(provider, "base_url", ""),
+                "temperature": request.temperature, "seed": request.seed,
+                "max_tokens": request.max_tokens, "json_mode": request.json_mode,
+                "images": request.images, "extra": request.metadata.get("cache_extra"),
+            },
         )
 
         if use_cache:
@@ -228,7 +234,7 @@ class TeacherService:
             call["id"],
             {
                 "provider": provider_name,
-                "model": model or request.metadata.get("model", ""),
+                "model": effective_model,
                 "cache_key": key,
                 "request_json": canonical_json(
                     {

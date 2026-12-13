@@ -19,6 +19,7 @@ export function render(state) {
     return root;
   }
 
+  const isLatex = state.projects.find((project) => project.id === projectId)?.taskpack === "markdown_to_latex";
   const picker = h("select");
   const pickerStatus = h("p", { class: "muted", role: "status" });
   const host = h("div");
@@ -37,7 +38,8 @@ export function render(state) {
     picker.replaceChildren(h("option", { value: "" }, "选择一份产物"), ...displayRows);
     picker.value = generationId || "";
     pickerStatus.textContent = !rows.length && !generationId
-      ? "项目还没有生成产物。可以在材料页生成预览，教师分流的案例请在待决策打开。" : "";
+      ? (isLatex ? "可在材料页批量生成预览，再选择一份产物标注。" : "训练整理语料后，可在这里查看问答预览。")
+        + "教师分流的案例请在「待决策」查看。" : "";
     pickerStatus.hidden = !pickerStatus.textContent;
   }
 
@@ -57,7 +59,7 @@ export function render(state) {
   picker.onchange = () => {
     location.hash = picker.value ? "#/workbench?generation=" + encodeURIComponent(picker.value) : "#/workbench";
   };
-  if (generationId) teardownPreview = annotate(host, projectId, generationId, questionId);
+  if (generationId) teardownPreview = annotate(host, projectId, generationId, questionId, isLatex);
   root.refresh = refresh;
   window.addEventListener("gf:teardown", () => {
     detached = true;
@@ -67,7 +69,8 @@ export function render(state) {
   return root;
 }
 
-function annotate(host, projectId, generationId, questionId) {
+function annotate(host, projectId, generationId, questionId, isLatex) {
+  const format = isLatex ? "TeX" : "文本";
   let generation;
   let pdf;
   let layer;
@@ -129,13 +132,13 @@ function annotate(host, projectId, generationId, questionId) {
       if (mode === "tex") {
         const code = h("pre", { class: "artifact-preview" });
         output.append(code);
-        locationHint.textContent = "可选中有问题的 TeX 片段，再填写缺陷。";
+        locationHint.textContent = "可选中有问题的" + format + "片段，再填写缺陷。";
         code.textContent = await api.artifactText(generation.tex_artifact_id);
         code.onpointerup = () => {
           const selected = window.getSelection();
           if (!selected || !code.contains(selected.anchorNode) || !code.contains(selected.focusNode)) return;
           quote = String(selected).trim().slice(0, 250);
-          if (quote) locationHint.textContent = "已选 TeX 片段";
+          locationHint.textContent = quote ? "已选" + format + "片段" : "可直接填写整份产物的缺陷。";
         };
         return;
       }
@@ -186,7 +189,7 @@ function annotate(host, projectId, generationId, questionId) {
     originalLinks.append(fileLink(target, "打开原 TeX"), fileLink(source, "打开原文件"));
     if (original) showOriginal(original, originalTitle.textContent);
     else referenceText.textContent = "此产物没有关联的原文件。";
-    outputLinks.append(fileLink(generation.tex_artifact_id, "打开生成 TeX"), fileLink(generation.pdf_artifact_id, "打开生成 PDF"));
+    outputLinks.append(fileLink(generation.tex_artifact_id, isLatex ? "打开生成 TeX" : "打开问答预览"), fileLink(generation.pdf_artifact_id, "打开生成 PDF"));
     if (!generation.pdf_artifact_id && !generation.tex_artifact_id) {
       output.append(empty("没有可标注的产物。"));
       return;
@@ -212,7 +215,7 @@ function annotate(host, projectId, generationId, questionId) {
       const saved = await api.createAnnotation(projectId, {
         artifact_id: id, artifact_revision: revision, document_id: generation.document_id,
         page_index: box?.pageIndex || 0, bbox: box?.bbox || [],
-        comment: quote ? "TeX 片段：" + quote + "\n" + text : text,
+        comment: quote ? format + " 片段：" + quote + "\n" + text : text,
       });
       comment.value = "";
       box = null;

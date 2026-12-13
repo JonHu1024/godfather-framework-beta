@@ -271,35 +271,38 @@ def run_training(
 
         metrics: dict[str, Any] = {}
         last_emit = 0.0
-        log_lines: list[str] = []
+        log_path = output_dir / "train.log"
+        failure_reason = ""
         assert process.stdout is not None
-        for raw_line in process.stdout:
-            line = raw_line.rstrip("\n")
-            log_lines.append(line)
-            parsed = backend.parse_log_line(line)
-            now = time.time()
-            if parsed and parsed.get("metrics"):
-                metrics.update(parsed["metrics"])
-            if parsed and (now - last_emit > 0.5 or parsed.get("level") == "error"):
-                last_emit = now
-                step_metrics = parsed.get("metrics") or {}
-                if step_metrics.get("step") is not None and step_metrics.get("total_steps"):
-                    job.progress(step_metrics["step"], step_metrics["total_steps"], "train", parsed.get("message", ""))
-                job.emit_event(
-                    stage="train",
-                    message=parsed.get("message", line)[:500],
-                    level=parsed.get("level", "info"),
-                    payload=parsed.get("metrics", {}),
-                )
-            elif not parsed:
-                job.emit_event(stage="train", message=line[:500])
+        # 长任务逐行落盘。中断仍有日志，退出或解析失败时均关闭管道。
+        with process.stdout as stream, log_path.open("w", encoding="utf-8", buffering=1) as log:
+            ctx.db.update("training_runs", run_id, {"log_path": str(log_path)})
+            for raw_line in stream:
+                line = raw_line.rstrip("\n")
+                log.write(line + "\n")
+                parsed = backend.parse_log_line(line)
+                now = time.time()
+                if parsed and parsed.get("level") == "error":
+                    failure_reason = str(parsed.get("message") or "")[:500]
+                if parsed and parsed.get("metrics"):
+                    metrics.update(parsed["metrics"])
+                if parsed and (now - last_emit > 0.5 or parsed.get("level") == "error"):
+                    last_emit = now
+                    step_metrics = parsed.get("metrics") or {}
+                    if step_metrics.get("step") is not None and step_metrics.get("total_steps"):
+                        job.progress(step_metrics["step"], step_metrics["total_steps"], "train", parsed.get("message", ""))
+                    job.emit_event(
+                        stage="train",
+                        message=parsed.get("message", line)[:500],
+                        level=parsed.get("level", "info"),
+                        payload=parsed.get("metrics", {}),
+                    )
+                elif not parsed:
+                    job.emit_event(stage="train", message=line[:500])
 
         exit_code = process.wait()
         duration = time.time() - started
         RUNNING_PROCESSES.pop(run_id, None)
-
-        log_path = output_dir / "train.log"
-        log_path.write_text("\n".join(log_lines), encoding="utf-8")
 
         # 被取消不算失败，但已产出的日志与适配器路径必须保留（否则排障与续训都无从下手）
         job_row = ctx.db.query_one("SELECT status FROM jobs WHERE id = ?", (job.job_id,))
@@ -330,13 +333,14 @@ def run_training(
         adapter_dir = output_dir / "adapter"
         adapter_ok = adapter_dir.exists() and any(adapter_dir.iterdir())
         if exit_code != 0 or not adapter_ok:
-            detail = "训练进程未成功退出" if exit_code != 0 else "训练结束但没有产出适配器"
+            detail = failure_reason or ("训练进程未成功退出" if exit_code != 0 else "训练结束但没有产出适配器")
             ctx.db.update(
                 "training_runs",
                 run_id,
                 {
                     "status": "failed",
                     "error": detail,
+                    "log_path": str(log_path),
                     "metrics_json": canonical_json({"exit_code": exit_code, **metrics}),
                     "finished_at": now_iso(),
                     "updated_at": now_iso(),

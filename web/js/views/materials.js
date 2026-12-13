@@ -1,12 +1,9 @@
 import { api, artifactUrl, cachedProjectData } from "../api.js";
+import { importFiles, importState } from "../imports.js";
 import { clear, confirmDialog, empty, h, pill, showError, toast } from "../ui.js";
 
 const normalizePath = (value) => (value || "").replaceAll("\\", "/");
 const leaf = (value) => normalizePath(value).split("/").pop();
-const stem = (value) => normalizePath(value).replace(/\.[^.\/]+$/, "").toLowerCase();
-const extension = (value) => leaf(value).split(".").pop().toLowerCase();
-const FILE_TYPES = { md: "reference_md", markdown: "reference_md", tex: "reference_tex", pdf: "reference_pdf" };
-const MARKDOWN = new Set(["md", "markdown", "txt"]);
 const MATERIAL_GROUPS = { sources: "source", references: "reference", attachments: "attachment", labeled_uploads: "labeled" };
 
 function fileLink(id, title) {
@@ -57,7 +54,6 @@ export function render(state) {
   let deleting = false;
   let items = cachedProjectData(projectId, "material-tree");
   let version = 0;
-  let uploadBusy = false;
   let detached = false;
   let updateTimer;
   let batchMessage = "";
@@ -162,64 +158,32 @@ export function render(state) {
     return [input, h("button", { type: "button", class: source || reference ? "btn sm" : "btn", onClick: () => input.click() }, label)];
   }
 
-  async function upload(files, { source = null, reference = null } = {}) {
-    if (!files.length || uploadBusy) return;
-    items ||= { sources: [], references: [], attachments: [], labeled_uploads: [] };
+  function upload(files, { source = null, reference = null } = {}) {
     const asReference = reference || mode.value === "reference" && !source;
-    uploadBusy = true;
-    clear(uploadLog);
-    const pairs = new Map();
-    const refs = new Map();
-    const names = (file) => normalizePath(file.webkitRelativePath || file.name);
-    // 先导入 Markdown，再处理同名 TeX。
-    const ordered = [...files].sort((a, b) => Number(extension(names(a)) === "tex") - Number(extension(names(b)) === "tex"));
-    let added = 0;
-    try {
-      for (const file of ordered) {
-        if (detached) break;
-        const name = names(file);
-        const ext = extension(name);
-        const key = stem(name);
-        const row = h("div", { class: "row-between subcard" }, h("span", {}, name), pill("正在导入", "accent"));
-        uploadLog.append(row);
-        try {
-          let kind;
-          let sourceId = source?.id || "";
-          let refId = reference?.id || "";
-          if (asReference) {
-            kind = FILE_TYPES[ext];
-            if (!kind) throw new Error("参考样例支持 Markdown、TeX 和 PDF");
-            const sameName = items.references.filter((item) => stem(item.title + ".ref") === key);
-            refId ||= refs.get(key) || (sameName.length === 1 ? sameName[0].id : "");
-          } else if (isLatex && ext === "tex") {
-            kind = "target_tex";
-            const existing = items.sources.filter((item) => stem(item.filename) === key);
-            sourceId ||= pairs.has(key) ? pairs.get(key) : existing.length === 1 ? existing[0].id : "";
-            if (!sourceId) throw new Error("请选择对应 Markdown 节点并点「关联 TeX」");
-          } else if (isLatex && MARKDOWN.has(ext)) kind = "markdown";
-          else if (!isLatex && ["jsonl", "json", "csv", "tsv", "md", "markdown", "txt"].includes(ext)) kind = "dataset";
-          else kind = "asset";
-          const form = new FormData();
-          form.append("kind", kind);
-          form.append("filename", name);
-          form.append("file", file);
-          if (sourceId) form.append("source_id", sourceId);
-          if (refId) form.append("reference_id", refId);
-          const result = await api.uploadMaterial(projectId, form);
-          if (kind === "markdown" && result.source_document_id) {
-            pairs.set(key, pairs.has(key) ? "" : result.source_document_id);
-          }
-          if (result.reference_id) refs.set(key, result.reference_id);
-          row.lastChild.replaceWith(pill(kind === "target_tex" ? "已关联 TeX" : "已导入", "ok"));
-          added++;
-        } catch (error) {
-          row.lastChild.replaceWith(pill(error.message, "danger"));
-        }
-      }
-      if (added) await refresh();
-    } finally {
-      uploadBusy = false;
-    }
+    return importFiles(projectId, files, { isLatex, asReference, source, reference });
+  }
+
+  function showImport() {
+    const batch = importState(projectId);
+    if (!batch) return;
+    mode.disabled = batch.active;
+    for (const button of dropzone.querySelectorAll("button")) button.disabled = batch.active;
+    const summary = batch.active
+      ? "正在导入 " + batch.done + " / " + batch.total + " · " + batch.name
+      : "已导入 " + batch.added + " / " + batch.total + " 个文件"
+        + (batch.reused ? "，其中 " + batch.reused + " 份未变，已复用" : "");
+    clear(uploadLog).append(h("div", { class: "import-progress" },
+      h("strong", {}, summary),
+      batch.active ? h("progress", { value: batch.done, max: batch.total, "aria-label": "导入进度" }) : null));
+    if (batch.issues.length) uploadLog.append(h("details", { class: "import-issues", open: !batch.active },
+      h("summary", {}, "请检查 " + batch.issues.length + " 项"),
+      h("ul", {}, batch.issues.map((issue) => h("li", {}, issue)))));
+  }
+
+  function onImport(event) {
+    if (event.detail.projectId !== projectId) return;
+    showImport();
+    if (!importState(projectId).active) refresh();
   }
 
   function redrawTree() {
@@ -233,7 +197,7 @@ export function render(state) {
           h("div", { class: "stack material-children" },
             fileLink(source.artifact_id, "原始文件"),
             fileLink(source.target_tex_id, "配对的参考 TeX"),
-            fileLink(source.tex_artifact_id, "生成 TeX"),
+            fileLink(source.tex_artifact_id, isLatex ? "生成 TeX" : "问答预览"),
             fileLink(source.pdf_artifact_id, "生成 PDF"),
             source.generation_id && (source.pdf_artifact_id || source.tex_artifact_id)
               ? h("a", { href: "#/workbench?generation=" + encodeURIComponent(source.generation_id) }, "标注产物") : null,
@@ -252,10 +216,10 @@ export function render(state) {
             h("div", { class: "row" }, uploadControl("补充参考文件", { reference: sample })))),
         deleteButton("reference", sample, sample.title || "参考样例")), open, "references");
     clear(list).append(
-      h("section", { class: "card stack" }, h("h2", {}, "训练材料"),
+      h("section", { class: "card stack" }, h("h2", {}, "训练材料 · " + sources.length),
         sources.length ? sourceTree : empty("还没有训练材料。"),
         isLatex && items.sources.length ? makeBatch(open.has("batch")) : null),
-      (isLatex || items.references.length) ? h("section", { class: "card stack" }, h("h2", {}, "参考样例"),
+      (isLatex || items.references.length) ? h("section", { class: "card stack" }, h("h2", {}, "参考样例 · " + items.references.length),
         items.references.length ? refTree : empty("可添加给教师参考的 Markdown / TeX / PDF。")) : null,
       items.attachments.length ? h("section", { class: "card stack" },
         h("h2", {}, "附件"), h("ul", { class: "material-tree" }, items.attachments.map((item) =>
@@ -300,15 +264,24 @@ export function render(state) {
         h("div", { class: "row" }, submit, status)));
   }
 
-  const dropzone = h("section", { class: "card stack", "data-testid": "mat-dropzone" },
-    isLatex ? h("label", { class: "row" }, "导入到", mode) : null,
-    h("div", { class: "row" }, uploadControl("选择文件"), uploadControl("导入文件夹", { folder: true })),
+  const dropzone = h("section", { class: "material-dropzone stack", "data-testid": "mat-dropzone" },
+    h("div", { class: "row-between" },
+      h("div", { class: "row" }, h("h2", {}, "拖入文件或选择文件夹"),
+        isLatex ? h("label", { class: "row" }, "导入到", mode) : null),
+      h("div", { class: "row" }, uploadControl("选择文件"), uploadControl("导入文件夹", { folder: true }))),
     h("p", { class: "muted" }, isLatex
-      ? "支持拖入文件。同一目录的同名 Markdown / TeX 会自动配对，也可在材料节点手动关联。"
-      : "可拖入带答案的 JSONL、JSON、CSV 或 Markdown。"),
+      ? "同一目录下的同名 Markdown 和 TeX 会自动配对。参考样例只供对照，不直接参加训练。"
+      : "支持带答案的 JSONL、JSON、CSV、TSV 和 Markdown。其他格式将作为附件保存。"),
+    !isLatex ? h("details", {}, h("summary", {}, "查看 JSONL 示例"),
+      h("pre", {}, '{"instruction":"将早上好翻译成英文","output":"Good morning."}')) : null,
     uploadLog);
-  dropzone.ondragover = (event) => { event.preventDefault(); };
-  dropzone.ondrop = (event) => { event.preventDefault(); upload(Array.from(event.dataTransfer.files)).catch(showError); };
+  dropzone.ondragover = (event) => { event.preventDefault(); dropzone.classList.add("is-dragging"); };
+  dropzone.ondragleave = () => dropzone.classList.remove("is-dragging");
+  dropzone.ondrop = (event) => {
+    event.preventDefault();
+    dropzone.classList.remove("is-dragging");
+    upload(Array.from(event.dataTransfer.files)).catch(showError);
+  };
 
   root.append(h("div", { class: "page-head" }, h("h1", {}, "材料"),
     h("a", { class: "btn primary", href: "#/dashboard" }, "前往训练")), dropzone, deleteToolbar, list);
@@ -318,10 +291,13 @@ export function render(state) {
     clearTimeout(updateTimer);
     updateTimer = setTimeout(refresh, 350);
   }
+  showImport();
+  window.addEventListener("gf:import", onImport);
   window.addEventListener("gf:event", onEvent);
   window.addEventListener("gf:teardown", () => {
     detached = true;
     clearTimeout(updateTimer);
+    window.removeEventListener("gf:import", onImport);
     window.removeEventListener("gf:event", onEvent);
   }, { once: true });
   if (items) redrawTree();

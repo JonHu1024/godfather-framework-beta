@@ -18,6 +18,10 @@ export function render(state) {
   const draft = new Map();
   const previews = new Map();
   const query = new URLSearchParams(location.hash.split("?")[1]);
+  let focused = query.get("question");
+  let position = 0;
+  let lastData = "";
+  const isLatex = state.projects.find((project) => project.id === projectId)?.taskpack === "markdown_to_latex";
   let detached = false;
   let version = 0;
 
@@ -50,14 +54,33 @@ export function render(state) {
   }
 
   function showCards(cards) {
+    const data = JSON.stringify(cards);
+    if (lastData === data) return;
+    lastData = data;
     const waiting = cards.filter((card) => card.status === "open");
     const resolved = cards.filter((card) => card.status === "answered");
-    list.replaceChildren(...(waiting.length ? waiting.map(makeCard) : [empty("目前没有需要你处理的案例。")]));
+    // 一次只读取当前案例的附件，长列表也不会同时发出数百次文件请求。
+    const showCurrent = () => {
+      if (!waiting.length) {
+        list.replaceChildren(empty("目前没有需要你处理的案例。"));
+        return;
+      }
+      const match = waiting.findIndex((card) => card.id === focused);
+      position = match < 0 ? Math.min(position, waiting.length - 1) : match;
+      focused = waiting[position].id;
+      const move = (next) => { focused = waiting[next].id; showCurrent(); };
+      const controls = h("div", { class: "row-between" },
+        h("strong", {}, "待决策 " + (position + 1) + " / " + waiting.length),
+        h("div", { class: "row" },
+          h("button", { type: "button", class: "btn sm", disabled: !position, onClick: () => move(position - 1) }, "上一项"),
+          h("button", { type: "button", class: "btn sm", disabled: position === waiting.length - 1,
+            onClick: () => move(position + 1) }, "下一项")));
+      list.replaceChildren(controls, makeCard(waiting[position]));
+    };
+    showCurrent();
     completed.hidden = !resolved.length;
     completedList.replaceChildren(...resolved.map((card) => h("section", { class: "subcard stack" },
       h("strong", {}, card.question), h("span", { class: "muted" }, card.answer?.answer || "已保存"))));
-    const focused = query.get("question");
-    if (focused) document.getElementById("question-" + focused)?.scrollIntoView({ block: "nearest" });
   }
 
   function makeCard(card) {
@@ -99,8 +122,8 @@ export function render(state) {
     return h("section", { class: "card stack", id: "question-" + card.id, "data-testid": "inbox-card-" + card.id },
       h("div", { class: "row-between" }, h("h2", {}, card.question), h("span", { class: "muted" }, fmtTime(card.created_at))),
       context.reason ? h("p", {}, context.reason) : null,
-      showExample ? h("div", { class: "grid cols-2" },
-        textPreview(context.reference_artifact_id, "原答案 / TeX", true),
+      showExample ? h("div", { class: "grid cols-2 review-comparison" },
+        textPreview(context.reference_artifact_id, isLatex ? "参考 TeX" : "参考答案", true),
         context.candidate_artifact_id ? textPreview(context.candidate_artifact_id, "模型产物", true)
           : h("p", { class: "muted" }, "模型没有生成内容。")) : null,
       showExample ? textPreview(context.source_artifact_id, "查看原输入", false) : null,
@@ -109,7 +132,7 @@ export function render(state) {
       }, "打开产物并标注") : null,
       context.kind === "material_review" && context.source_artifact_id ? h("div", { class: "row" },
         h("a", { href: artifactUrl(context.source_artifact_id), target: "_blank", rel: "noopener" }, "原始材料"),
-        h("a", { href: "#/materials" }, "补充配对文件")) : null,
+        h("a", { href: "#/materials" }, isLatex ? "补充配对文件" : "补充带答案的语料")) : null,
       input, h("div", { class: "row" }, submit, ok, status));
   }
 

@@ -2,6 +2,11 @@
 .uvcache/
 .npmcache/
 .tmp/
+.work-tests/
+.env
+.env.local
+dist/
+build/
 __pycache__/
 *.pyc
 .pytest_cache/

@@ -3,7 +3,58 @@ from __future__ import annotations
 
 import io
 
+import pytest
+
 from tests.conftest import drain_jobs
+
+
+@pytest.mark.parametrize("mode", ["embedded", "external"])
+def test_app_lifespan_owns_workers_and_releases_database(settings, mode, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from godfather.app import create_app
+
+    settings.worker.mode = mode
+    app = create_app(settings)
+    ctx = app.state.ctx
+    shutdown = []
+    original = ctx.kernel.shutdown
+
+    def record_shutdown():
+        shutdown.append(True)
+        original()
+
+    monkeypatch.setattr(ctx.kernel, "shutdown", record_shutdown)
+    with TestClient(app) as client:
+        assert client.get("/api/projects").is_success
+        assert bool(ctx.queue._threads) == (mode == "embedded")
+        assert all(thread.is_alive() for thread in ctx.queue._threads)
+        assert ctx.db.scalar("SELECT count(*) FROM events WHERE stage='startup'") == 1
+        ctx.db.close()
+    assert shutdown == [True]
+    assert all(not thread.is_alive() for thread in ctx.queue._threads)
+
+
+def test_database_isolates_threads_and_releases_idle_connections(tmp_path):
+    import sqlite3
+    from concurrent.futures import ThreadPoolExecutor
+
+    from godfather.db import Database
+
+    db = Database(tmp_path / "test.sqlite3")
+    main = db.conn
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        worker = pool.submit(getattr, db, "conn").result()
+        assert worker is not main
+        assert pool.submit(getattr, db, "conn").result() is worker
+        db.close()
+        assert pool.submit(db.scalar, "SELECT 1").result() == 1
+        pool.submit(int).result()  # 等待执行器释放上一条任务中的绑定方法
+        # 在池线程仍存活时释放整个数据库对象。
+        del db
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            worker.execute("SELECT 1")
+
 
 SAMPLE = """# 示例文档
 

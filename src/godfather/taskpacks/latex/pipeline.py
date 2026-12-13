@@ -854,8 +854,9 @@ def _finalize(
         },
     )
 
+    example_id = None
     if verdict in {"pass", "warn"}:
-        _record_training_example(
+        example_id = _record_training_example(
             ctx,
             project_id=project_id,
             document_id=document_id,
@@ -878,6 +879,7 @@ def _finalize(
     )
 
     outcome = {
+        "example_ids": [example_id] if example_id else [],
         "generation_id": generation_id,
         "tex_artifact_id": tex_artifact["id"],
         "pdf_artifact_id": pdf_artifact_id,
@@ -1359,13 +1361,13 @@ def _record_training_example(
     label_origin: str | None = None,
     annotation_ids: list[str] | None = None,
     example_extra: dict[str, Any] | None = None,
-) -> None:
+) -> str | None:
     """把一次通过的生成登记为 SFT 候选（按设计文档 §4 的样例结构）。"""
     document = ctx.db.query_one("SELECT * FROM documents WHERE id = ?", (document_id,)) or {}
     generation = ctx.db.query_one("SELECT * FROM generations WHERE id = ?", (generation_id,)) or {}
     tex_artifact_id = generation.get("tex_artifact_id") or ""
     if not tex_artifact_id:
-        return
+        return None
     tex_text = ctx.store.read_text(tex_artifact_id, encoding="utf-8-sig")
     # 训练输入用**原始 Markdown**（保留 $$ 定界符与代码围栏）：
     # 块拼接会把公式定界符、代码围栏都丢掉 ——
@@ -1383,7 +1385,7 @@ def _record_training_example(
         (source_group_id, document.get("source_revision", ""), canonical_json({"tex": tex_text})),
     )
     if duplicate:
-        return
+        return duplicate["id"]
     example_id = new_id("ex")
     ctx.db.insert(
         "training_examples",
@@ -1433,3 +1435,4 @@ def _record_training_example(
     )
     if example_extra:
         ctx.db.update("training_examples", example_id, example_extra)
+    return example_id

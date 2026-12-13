@@ -80,53 +80,59 @@ def import_labeled_jsonl(ctx: AppContext, project_id: str, data: bytes, filename
 def parse_sft_source_items(raw_text: str, filename: str = "") -> list[dict[str, Any]]:
     """把 JSONL / JSON / CSV / Markdown 或纯文本解析为统一条目的输入/参考输出列表。"""
     ext = ("." + filename.rsplit(".", 1)[-1].lower()) if "." in filename else ""
-    text = (raw_text or "").replace("\r\n", "\n").strip()
-    if not text:
+    text = (raw_text or "").lstrip("\ufeff").replace("\r\n", "\n")
+    if not text.strip():
         return []
 
     items: list[dict[str, Any]] = []
-    # 1. JSON / JSONL
-    if ext in {".jsonl", ".json"} or text.startswith("{") or text.startswith("["):
-        loaded: list[dict[str, Any]] = []
-        if ext == ".json" or text.startswith("["):
-            try:
-                parsed = json.loads(text)
-                if isinstance(parsed, list):
-                    loaded = [x for x in parsed if isinstance(x, dict)]
-                elif isinstance(parsed, dict):
-                    loaded = [parsed]
-            except json.JSONDecodeError:
-                loaded = []
-        if not loaded:
-            for line in text.splitlines():
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    obj = json.loads(line)
-                    if isinstance(obj, dict):
-                        loaded.append(obj)
-                except json.JSONDecodeError:
-                    continue
-        for idx, obj in enumerate(loaded, start=1):
-            norm = _normalize_sft_record(obj, idx)
-            if norm:
-                items.append(norm)
-        if items:
-            return items
+    seen = set()
 
-    # 2. CSV / TSV
+    def add_record(obj: Any, number: int, location: str) -> None:
+        item = _normalize_sft_record(obj, number) if isinstance(obj, dict) else None
+        if not item:
+            raise ValueError(f"{location} 缺少输入，请填写 instruction、prompt、question 或 messages。")
+        if item["block_id"] in seen:
+            raise ValueError(f"{location} 的 id 重复，请使用不同的 id 或省略该字段。")
+        seen.add(item["block_id"])
+        items.append(item)
+
+    # 指定了结构化格式时，不能静默丢行或把损坏的文件当纯文本训练。
     if ext in {".csv", ".tsv"}:
-        dialect_delim = "\t" if ext == ".tsv" else ","
-        reader = csv.DictReader(io.StringIO(text), delimiter=dialect_delim)
-        for idx, row in enumerate(reader, start=1):
-            norm = _normalize_sft_record({str(k).strip(): v for k, v in row.items() if k}, idx)
-            if norm:
-                items.append(norm)
-        if items:
+        reader = csv.DictReader(io.StringIO(text), delimiter="\t" if ext == ".tsv" else ",", strict=True)
+        try:
+            for idx, row in enumerate(reader, start=1):
+                if None in row:
+                    raise ValueError(f"第 {reader.line_num} 行的列数超过表头，请检查分隔符和引号。")
+                add_record({k.strip(): v for k, v in row.items() if k}, idx, f"第 {reader.line_num} 行")
+        except csv.Error as exc:
+            raise ValueError(f"第 {reader.line_num} 行的表格格式有误。") from exc
+        return items
+
+    if ext in {".json", ".jsonl"} or text.lstrip().startswith(("{", "[")):
+        try:
+            if ext == ".json" or text.lstrip().startswith("["):
+                parsed = json.loads(text)
+                for idx, obj in enumerate(parsed if isinstance(parsed, list) else [parsed], start=1):
+                    add_record(obj, idx, f"第 {idx} 条")
+            else:
+                for line_number, line in enumerate(io.StringIO(text), start=1):
+                    if not line.strip():
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except json.JSONDecodeError as exc:
+                        raise ValueError(f"第 {line_number} 行不是有效的 JSON，请检查引号和括号。") from exc
+                    add_record(obj, len(items) + 1, f"第 {line_number} 行")
             return items
+        except ValueError as exc:
+            if ext in {".json", ".jsonl"}:
+                if isinstance(exc, json.JSONDecodeError):
+                    raise ValueError(f"第 {exc.lineno} 行第 {exc.colno} 列的 JSON 格式有误。") from exc
+                raise
+            items.clear()  # Markdown 也可以从链接或方括号开始。
 
     # 3. Markdown / 文本按分段或标题切分成条
+    text = re.sub(r"\n{2,}(?=(?:###?\s*回答|A:|Output:|Answer:))", "\n", text, flags=re.IGNORECASE)
     chunks = [part.strip() for part in re.split(r"\n{2,}", text) if part.strip()]
     for idx, chunk in enumerate(chunks, start=1):
         prompt = chunk
@@ -171,14 +177,11 @@ def _normalize_sft_record(obj: dict[str, Any], idx: int) -> dict[str, Any] | Non
         inst = str(obj.get("instruction") or obj.get("prompt") or obj.get("input") or obj.get("question") or "").strip()
         extra_in = str(obj.get("input") or "").strip() if obj.get("instruction") else ""
         prompt = f"{inst}\n\n{extra_in}".strip() if extra_in and extra_in != inst else inst
-        target = str(
-            obj.get("output")
-            or obj.get("response")
-            or obj.get("answer")
-            or obj.get("completion")
-            or obj.get("target")
-            or ""
-        ).strip()
+        for key in ("output", "response", "answer", "completion", "target"):
+            value = obj.get(key)
+            if value is not None and str(value).strip():
+                target = value.strip() if isinstance(value, str) else canonical_json(value)
+                break
         system = str(obj.get("system") or "").strip()
 
     if not prompt:
@@ -206,10 +209,15 @@ def parse_sft_document(
     artifact = ctx.store.get(artifact_id)
     if not artifact:
         raise ValueError(f"找不到素材产物：{artifact_id}")
-    raw_text = ctx.store.read_text(artifact_id)
+    try:
+        raw_text = ctx.store.read_bytes(artifact_id).decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise ValueError("语料需要使用 UTF-8 编码。") from exc
     meta = json.loads(artifact.get("meta_json") or "{}")
     filename = str(meta.get("filename") or title or "dataset.jsonl")
     items = parse_sft_source_items(raw_text, filename=filename)
+    if not items:
+        raise ValueError("未找到可用的输入，请检查材料格式。")
 
     if document_id is None:
         source_id = new_id("src")
@@ -265,6 +273,7 @@ def parse_sft_document(
         "revision": revision,
         "title": title or filename,
         "block_count": len(items),
+        "missing_answers": sum(not item["meta"]["target_hint"] for item in items),
     }
 
 
@@ -322,7 +331,8 @@ def run_sft_generation(
     actual_model = model
 
     for index, item in enumerate(blocks, start=1):
-        job.progress(done=index, total=len(blocks), stage="generate", message=f"处理样本 {index}/{len(blocks)}")
+        if mode != "rule_only" or index in {1, len(blocks)} or index % 100 == 0:
+            job.progress(done=index, total=len(blocks), stage="generate", message=f"处理样本 {index}/{len(blocks)}")
         prompt_text = str(item.get("text") or "").strip()
         meta = item.get("meta") or {}
         system_text = str(meta.get("system") or DEFAULT_SFT_SYSTEM_PROMPT).strip()
@@ -443,6 +453,7 @@ def run_sft_generation(
         "generation_id": generation_id,
         "tex_artifact_id": preview_art["id"],
         "recorded": len(recorded_ids),
+        "example_ids": recorded_ids,
         "stats": stats,
         "verdict": "pass" if recorded_ids else "warn",
     }

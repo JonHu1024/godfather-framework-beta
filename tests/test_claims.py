@@ -199,9 +199,19 @@ def test_claim_revision_reuses_generation_row():
 
 def test_claim_empty_answers_are_dropped_before_training():
     """空答案样本要在进数据集之前剔除。"""
-    source = read("training/scripts/train_local.py")
-    assert "usable_records" in source, "空答案样本没有在构造数据集前剔除"
-    assert "dropped_empty_answer_samples" in source
+    from godfather.training.scripts.train_local import prepare_samples
+
+    def tokenizer(text, **kwargs):
+        return {"input_ids": list(text.encode())}
+
+    records = [
+        {"messages": [{"role": "user", "content": "q"}, {"role": "assistant", "content": target}]}
+        for target in ["", "   ", "answer"]
+    ]
+    samples, _, stats = prepare_samples(tokenizer, records, max_len=128, review_limit=0)
+    assert len(samples) == 1 and stats["dropped_empty_answer_samples"] == 2
+    ids, start = samples[0]
+    assert ids[start:].tolist() == list(b"answer")
 
 
 # --------------------------------------------------------------------------
@@ -449,8 +459,21 @@ def test_claim_snapshot_path_is_returned():
 
 def test_claim_truncated_samples_deduplicated():
     """truncated_samples 按样本去重，不能按 epoch 重复计数。"""
-    source = read("training/scripts/train_local.py")
-    assert "truncated_samples: set" in source or "truncated_samples = set()" in source
+    from godfather.training.scripts.train_local import prepare_samples
+
+    calls = []
+
+    def tokenizer(text, **kwargs):
+        calls.append(text)
+        return {"input_ids": list(text.encode())}
+
+    record = {"messages": [{"role": "user", "content": "q" * 200}, {"role": "assistant", "content": "yes"}]}
+    samples, _, stats = prepare_samples(tokenizer, [record], max_len=64, review_limit=0)
+    for _epoch in range(3):
+        ids, start = samples[0]
+        assert len(ids) == 64 and start == 61
+    assert stats["truncated_samples"] == 1
+    assert len(calls) == 2
 
 
 def test_claim_teardown_is_dispatched_before_clear():

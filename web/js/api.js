@@ -240,7 +240,7 @@ export const api = {
     req(`/api/events/history?project_id=${encodeURIComponent(projectId)}&limit=${limit}`),
 
   // M1 训练 / 导出 / 评测 / 模型版本
-  rounds: (id) => readProjectData(id, "rounds"),
+  roundOverview: (id) => readProjectData(id, "rounds/overview"),
   startRound: (id, payload) => req(`/api/projects/${id}/rounds`, { method: "POST", body: payload }),
   cancelRound: (id, jobId) => req(`/api/projects/${id}/rounds/${jobId}/cancel`, { method: "POST" }),
   retryFeedback: (id, runId) => req(`/api/projects/${id}/rounds/${runId}/feedback`, { method: "POST" }),

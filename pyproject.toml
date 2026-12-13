@@ -27,6 +27,10 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
+    # FastAPI 0.115 对应的 Starlette 测试客户端仍导入 AnyIO 4.15 弃用的 BlockingPortal 别名。
+    "anyio<4.15; python_version < '3.14'",
+    # Starlette 新版 TestClient 使用 httpx2。运行时的教师接口仍使用 httpx。
+    "httpx2>=2.18,<3; python_version >= '3.14'",
     "pytest>=8.3,<9; python_version < '3.14'",
     "pytest>=9.1,<10; python_version >= '3.14'",
     "pytest-asyncio>=0.25",
@@ -60,7 +64,7 @@ packages = ["src/godfather"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
-filterwarnings = ["ignore::DeprecationWarning"]
+asyncio_default_fixture_loop_scope = "function"
 
 [tool.ruff]
 line-length = 100

@@ -81,6 +81,28 @@ def test_teacher_cache_avoids_second_call(ctx, project, monkeypatch):
     assert len(calls) == 1
 
 
+def test_teacher_cache_follows_default_model_and_request_options(ctx, project, monkeypatch):
+    from godfather.providers.base import ProviderResult
+
+    provider = OllamaProvider(base_url="http://localhost:11434", default_model="first")
+    monkeypatch.setattr(provider, "model_digest", lambda model: "")
+    monkeypatch.setattr(provider, "generate", lambda request: ProviderResult(
+        ok=True, content=provider.default_model, provider="ollama", model=provider.default_model,
+    ))
+    monkeypatch.setattr(ctx.registry, "_providers", {"ollama": provider})
+
+    def call(**kwargs):
+        return ctx.teacher.call(project, "ollama", ProviderRequest(prompt="same question", **kwargs))
+
+    assert call().content == "first" and call().cached
+    provider.default_model = "second"
+    assert call().content == "second"
+    assert not call(json_mode=True).cached
+    assert not call(temperature=0.7).cached
+    provider.base_url = "http://localhost:11435"
+    assert not call().cached
+
+
 def test_teacher_cache_invalidated_by_policy_version(ctx, project, monkeypatch):
     class FakeProvider:
         name = "ollama"

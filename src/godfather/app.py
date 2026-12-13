@@ -1,6 +1,7 @@
 """FastAPI 应用工厂。"""
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, Request
@@ -13,6 +14,7 @@ from .api.scope import resolve_target_projects
 from .context import AppContext
 from .pairing import PairingManager
 from .settings import Settings, load_settings
+from .util import now_iso
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 WEB_DIR = PACKAGE_DIR / "web"
@@ -101,9 +103,32 @@ def register_job_handlers(ctx: AppContext) -> None:
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or load_settings()
     ctx = AppContext.create(settings)
-    register_job_handlers(ctx)
+    try:
+        register_job_handlers(ctx)
+    finally:
+        # 初始化与 ASGI 生命周期可能在不同的线程中运行。
+        ctx.db.close()
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        try:
+            if settings.worker.mode == "embedded":
+                ctx.queue.start_embedded(count=max(1, settings.worker.max_jobs))
+            ctx.db.execute(
+                "INSERT INTO events(project_id, run_id, job_id, stage, done, total, ts, artifact_ids_json,"
+                " cost_json, message, payload_json) VALUES(NULL,NULL,NULL,'startup',NULL,NULL,?,'[]','{}',?, '{}')",
+                (now_iso(), "服务已启动"),
+            )
+            yield
+        finally:
+            try:
+                ctx.queue.stop()
+                ctx.kernel.shutdown()
+            finally:
+                ctx.db.close()
 
     app = FastAPI(
+        lifespan=lifespan,
         title="Godfather",
         description="通用本地模型微调与热插拔任务工作台（Cordis 内核）",
         version="0.2.0",
@@ -240,24 +265,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # 记下来，供端点做"列表按会话范围过滤"
         request.state.pairing_project = unlocked
         return await call_next(request)
-
-    @app.on_event("startup")
-    async def _startup() -> None:
-        if settings.worker.mode == "embedded":
-            ctx.queue.start_embedded(count=max(1, settings.worker.max_jobs))
-        ctx.db.execute(
-            "INSERT INTO events(project_id, run_id, job_id, stage, done, total, ts, artifact_ids_json,"
-            " cost_json, message, payload_json) VALUES(NULL,NULL,NULL,'startup',NULL,NULL,?,'[]','{}',?, '{}')",
-            (
-                __import__("godfather.util", fromlist=["now_iso"]).now_iso(),
-                "服务已启动",
-            ),
-        )
-
-    @app.on_event("shutdown")
-    async def _shutdown() -> None:
-        ctx.queue.stop()
-        ctx.kernel.shutdown()
 
     @app.exception_handler(Exception)
     async def _unhandled(request: Request, exc: Exception):  # pragma: no cover

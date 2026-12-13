@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from ..context import AppContext
+from ..datasets import count_accepted_examples
 from ..training.base import TrainingConfig
 from ..util import new_id
 from .deps import get_ctx
@@ -33,7 +34,9 @@ def start_round(project_id: str, payload: RoundCreate, ctx: AppContext = Depends
     spec = ctx.taskpacks.get_optional(project["taskpack"])
     if not spec or not callable(spec.run_generation):
         raise HTTPException(422, "当前项目不支持从材料开始训练")
-    base = Path(payload.base_model.strip()).resolve()
+    if not payload.base_model.strip():
+        raise HTTPException(422, "请填写基座模型目录")
+    base = Path(payload.base_model.strip()).expanduser().resolve()
     if not (base / "config.json").is_file() or not any(base.glob("*.safetensors")):
         raise HTTPException(422, "基座目录应包含 config.json 和 safetensors 权重")
     if payload.load_in_4bit and payload.device == "cpu":
@@ -65,16 +68,46 @@ def start_round(project_id: str, payload: RoundCreate, ctx: AppContext = Depends
 
 @router.get("")
 def list_rounds(project_id: str, ctx: AppContext = Depends(get_ctx)) -> list[dict]:
+    return _recent_rounds(ctx, project_id)
+
+
+def _recent_rounds(ctx: AppContext, project_id: str, *, compact: bool = False) -> list[dict]:
+    # 工作区轮询只拉摘要，展开材料时再读取该任务的完整结果。
+    results = (
+        "json_remove(result_json, '$.materials') AS result_json, "
+        "json_array_length(result_json, '$.materials') AS material_count"
+        if compact else "result_json"
+    )
     rows = ctx.db.query_all(
-        "SELECT id, type, status, stage, progress_done, progress_total, error, created_at, result_json, "
+        "SELECT id, type, status, stage, progress_done, progress_total, error, created_at, "
+        f"{results}, "
+        "json_extract(payload_json,'$.config.device') AS device, "
+        "json_extract(payload_json,'$.config.max_seq_length') AS max_seq_length, "
+        "json_extract(payload_json,'$.review') AS review, "
         "json_extract(payload_json,'$.run_id') AS run_id, json_extract(payload_json,'$.mode') AS mode, "
         "json_extract(payload_json,'$.config.base_model') AS base_model FROM jobs "
-        "WHERE project_id=? AND type IN ('training.round','training.feedback') ORDER BY created_at DESC, rowid DESC LIMIT 12",
+        "WHERE project_id=? AND type IN ('training.round','training.feedback') "
+        "ORDER BY (status IN ('queued','running','paused_budget','paused_resource','waiting_user')) DESC, "
+        "created_at DESC, rowid DESC LIMIT 12",
         (project_id,),
     )
     for row in rows:
         row["result"] = json.loads(row.pop("result_json") or "{}")
     return rows
+
+
+@router.get("/overview")
+def round_overview(project_id: str, ctx: AppContext = Depends(get_ctx)) -> dict:
+    if not ctx.project(project_id):
+        raise HTTPException(404, "项目不存在")
+    materials = ctx.db.query_one(
+        "SELECT count(*) AS sources, count(t.tex_artifact_id) AS paired FROM source_documents s "
+        "LEFT JOIN material_targets t ON t.source_id=s.id WHERE s.project_id=? AND s.status!='removed'",
+        (project_id,),
+    )
+    if not materials["sources"]:
+        materials["accepted"] = count_accepted_examples(ctx.db, project_id)
+    return {"materials": materials, "rounds": _recent_rounds(ctx, project_id, compact=True)}
 
 
 @router.post("/{run_id}/feedback")

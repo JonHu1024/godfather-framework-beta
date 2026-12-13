@@ -103,6 +103,7 @@ CREATE TABLE IF NOT EXISTS documents (
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_doc_project ON documents(project_id);
+CREATE INDEX IF NOT EXISTS idx_doc_source ON documents(source_document_id, updated_at DESC, id DESC);
 
 CREATE TABLE IF NOT EXISTS document_revisions (
     id TEXT PRIMARY KEY,
@@ -134,6 +135,7 @@ CREATE TABLE IF NOT EXISTS generations (
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_gen_project ON generations(project_id);
+CREATE INDEX IF NOT EXISTS idx_gen_doc ON generations(document_id, created_at DESC, id DESC);
 
 -- 四层质量检查 --------------------------------------------------------
 CREATE TABLE IF NOT EXISTS validation_reports (
@@ -221,6 +223,7 @@ CREATE TABLE IF NOT EXISTS training_examples (
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_example_project ON training_examples(project_id, status);
+CREATE INDEX IF NOT EXISTS idx_example_source ON training_examples(source_group_id, project_id);
 
 CREATE TABLE IF NOT EXISTS dataset_snapshots (
     id TEXT PRIMARY KEY,
@@ -503,6 +506,26 @@ def _dedupe_job_idempotency_keys(conn: sqlite3.Connection) -> None:
         )
 
 
+class _ThreadConnection:
+    """在线程退出时关闭连接，包括 Web 线程池和短期的租约续期线程。"""
+
+    def __init__(self, path: Path):
+        # 读写仍由 threading.local 隔离。应用被回收时，最后释放 owner 的
+        # 可能是另一个线程；需要允许它关闭不再使用的连接。
+        self.connection = sqlite3.connect(
+            path, timeout=30.0, isolation_level=None, check_same_thread=False,
+        )
+
+    def close(self):
+        connection = getattr(self, "connection", None)
+        if connection is not None:
+            connection.close()
+            del self.connection
+
+    def __del__(self):
+        self.close()
+
+
 class Database:
     """线程安全的 SQLite 封装（每线程一个连接）。"""
 
@@ -516,20 +539,21 @@ class Database:
     # -- 连接管理 --
     @property
     def conn(self) -> sqlite3.Connection:
-        conn = getattr(self._local, "conn", None)
-        if conn is None:
-            conn = sqlite3.connect(self.path, timeout=30.0, isolation_level=None)
+        owner = getattr(self._local, "owner", None)
+        if owner is None:
+            owner = _ThreadConnection(self.path)
+            conn = owner.connection
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA foreign_keys=ON")
             conn.execute("PRAGMA busy_timeout=30000")
-            self._local.conn = conn
-        return conn
+            self._local.owner = owner
+        return owner.connection
 
     def close(self) -> None:
-        conn = getattr(self._local, "conn", None)
-        if conn is not None:
-            conn.close()
-            self._local.conn = None
+        owner = getattr(self._local, "owner", None)
+        if owner is not None:
+            owner.close()
+            del self._local.owner
 
     # -- 初始化 --
     def initialize(self) -> None:

@@ -458,6 +458,7 @@ def upload_material(
     dialect: str = Form("pandoc-markdown"),
     source_id: str = Form(""),
     reference_id: str = Form(""),
+    reuse_existing: bool = Form(False),
     ctx: AppContext = Depends(get_ctx),
     file: UploadFile = File(...),
 ) -> dict:
@@ -514,6 +515,12 @@ def upload_material(
         or not ctx.db.scalar("SELECT 1 FROM reference_examples WHERE id=? AND project_id=?", (reference_id, project_id))
     ):
         raise HTTPException(status_code=404, detail="参考样例不存在")
+    if kind == "markdown" and project.get("taskpack") == "markdown_to_latex":
+        try:
+            if not payload.decode("utf-8-sig").strip():
+                raise HTTPException(422, "Markdown 为空")
+        except UnicodeDecodeError as exc:
+            raise HTTPException(422, "Markdown 文件需要使用 UTF-8 编码") from exc
     media_type = MATERIAL_KINDS[kind]
     artifact = ctx.store.put_bytes(
         project_id,
@@ -551,6 +558,20 @@ def upload_material(
     document_id = None
     if kind in {"markdown", "corpus", "dataset"}:
         task_type = str(project.get("taskpack") or "markdown_to_latex")
+        # 网页重复导入同一个文件夹时复用未变的材料，避免累积相同样本。
+        # 只按同项目、同路径、同内容、同解析方式匹配，已移除的源文件不复用。
+        if reuse_existing and task_type in {"markdown_to_latex", "general_sft"}:
+            prior = ctx.db.query_one(
+                "SELECT s.id AS source_id, d.id AS document_id, d.title, r.revision, r.id AS revision_id, "
+                "json_array_length(r.blocks_json) AS block_count FROM source_documents s "
+                "JOIN documents d ON d.source_document_id=s.id JOIN document_revisions r ON r.document_id=d.id "
+                "WHERE s.project_id=? AND s.filename=? AND s.artifact_id=? AND s.dialect=? AND s.status='parsed' "
+                "ORDER BY d.updated_at DESC, r.revision DESC LIMIT 1",
+                (project_id, name, artifact["id"], dialect or ("jsonl" if task_type == "general_sft" else "pandoc-markdown")),
+            )
+            if prior:
+                return {"artifact": artifact, "source_document_id": prior.pop("source_id"),
+                        "document_id": prior["document_id"], "parse": prior, "reused": True}
         spec = ctx.taskpacks.get_optional(task_type)
         if task_type == "markdown_to_latex" or spec is None or not callable(spec.ingest_material):
             source_id = new_id("src")
@@ -582,13 +603,16 @@ def upload_material(
             ctx.db.update("source_documents", source_id, {"status": "parsed"})
             ctx.db.update("documents", document_id, {"source_document_id": source_id})
         else:
-            parsed = spec.ingest_material(
-                ctx,
-                project_id=project_id,
-                artifact_id=artifact["id"],
-                title=Path(name).stem,
-                dialect=dialect or "",
-            )
+            try:
+                parsed = spec.ingest_material(
+                    ctx,
+                    project_id=project_id,
+                    artifact_id=artifact["id"],
+                    title=Path(name).stem,
+                    dialect=dialect or "",
+                )
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
             document_id = parsed.get("document_id")
             doc_row = ctx.db.query_one("SELECT source_document_id FROM documents WHERE id = ?", (document_id,)) if document_id else None
             source_id = (doc_row or {}).get("source_document_id")

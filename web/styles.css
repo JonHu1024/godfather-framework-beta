@@ -1116,7 +1116,11 @@ dialog.modal::backdrop {
   }
   .sidenav.open { transform: translateX(0); }
   .nav-backdrop { position: fixed; inset: 0; background: var(--mask-bg); backdrop-filter: blur(4px); z-index: 75; }
-  .topbar { padding: 0 14px; }
+  .topbar { padding: 0 12px; gap: 6px; }
+  .topbar-left { flex: 1; gap: 4px; }
+  .topbar-right { flex-shrink: 0; gap: 4px; }
+  .project-switch select { min-width: 0; width: 100%; }
+  #project-taskpack-badge { display: none; }
   .main, .main.is-workbench { padding: 14px 12px 32px; }
   .workbench {
     grid-template-columns: 1fr;
@@ -1226,4 +1230,116 @@ progress {
   max-width: min(26rem, 100%);
   width: 14rem;
   accent-color: var(--accent);
+}
+
+/* 训练与材料页 */
+[hidden] { display: none !important; }
+summary { cursor: pointer; }
+.welcome,
+.training-materials,
+.material-dropzone {
+  padding: 20px 22px;
+  border-radius: var(--dsw-radius-lg);
+  background: linear-gradient(110deg, var(--brand-blue-soft), var(--card-fill));
+  border: 1px solid var(--focus-soft);
+  overflow-wrap: anywhere;
+}
+.welcome {
+  position: relative;
+  overflow: hidden;
+  padding: clamp(24px, 5vw, 64px);
+  margin-top: 12px;
+}
+.welcome::after {
+  content: "";
+  position: absolute;
+  width: 60%;
+  aspect-ratio: 1;
+  right: -13%;
+  top: -45%;
+  border-radius: 50%;
+  background: repeating-radial-gradient(closest-side, transparent 0 14px, var(--focus-soft) 15px 16px);
+  transform: skew(-12deg);
+  pointer-events: none;
+}
+.welcome > div { position: relative; z-index: 1; max-width: 32rem; }
+.welcome h1 { font-size: clamp(24px, 3vw, 34px); letter-spacing: -.03em; margin: 0; }
+.welcome p, .journey p, .training-materials p, .material-dropzone p, .training-form p, .round-card p {
+  margin: 0;
+  color: var(--muted);
+  line-height: 1.7;
+}
+.welcome p { font-size: 15px; }
+.welcome .btn, .training-submit .btn { min-height: 38px; padding-inline: 18px; }
+.journey {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  gap: 16px;
+}
+.journey li { padding: 20px; border: 1px solid var(--border); border-radius: var(--radius); }
+.journey span {
+  display: inline-grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  color: var(--brand-blue);
+  background: var(--brand-blue-soft);
+  border-radius: 50%;
+  margin-right: 8px;
+  font-weight: 600;
+}
+.journey h2 { display: inline; }
+.journey p { margin-top: 10px; }
+[data-testid="view-dashboard"] h2, .material-dropzone h2 { margin: 0; font-size: 16px; }
+.training-materials {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+.training-materials strong { display: block; font-size: 16px; margin-bottom: 4px; }
+.training-materials:empty, .training-error:empty, [data-testid="mat-upload-log"]:empty { display: none; }
+.training-error { color: var(--danger); overflow-wrap: anywhere; }
+.training-form {
+  display: grid;
+  gap: 16px;
+  padding: 22px;
+  background: var(--panel);
+  box-shadow: var(--shadow-soft);
+}
+.training-fields { display: grid; grid-template-columns: minmax(0, 1fr) 200px; gap: 18px; }
+.training-fields + p { margin-top: -10px; font-size: 12.5px; }
+.training-fields > *, .training-form input, .training-options .grid > * { min-width: 0; }
+.training-fields input, .training-fields select { height: 38px; border-radius: var(--radius-sm); }
+.training-options .grid { margin-top: 12px; align-items: center; }
+.training-submit { padding-top: 16px; border-top: 1px solid var(--border); gap: 12px; }
+.round-card { overflow-wrap: anywhere; }
+.round-card .notice.danger { color: var(--danger); }
+.round-card progress, .import-progress progress { accent-color: var(--brand-blue); }
+.round-materials, .import-issues ul { max-height: 17rem; overflow: auto; padding-inline-start: 20px; }
+.training-metrics { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin: 4px 0; }
+.training-metrics dt { color: var(--muted); font-size: 12px; }
+.training-metrics dd { margin: 3px 0 0; font-size: 18px; font-variant-numeric: tabular-nums; font-weight: 600; }
+.material-dropzone { border: 1px dashed var(--border-strong); padding-block: 24px; }
+.material-dropzone.is-dragging { border-color: var(--brand-blue); background: var(--brand-blue-soft); }
+.material-dropzone pre { overflow-x: auto; white-space: pre-wrap; }
+.import-progress { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.import-issues { padding: 10px 14px; background: var(--warn-soft); border-radius: var(--radius-sm); }
+.material-tree .material-delete { color: var(--danger); }
+.material-tree > li + li { border-top: 1px solid var(--border-l1); }
+@media (max-width: 600px) {
+  #conn-status { font-size: 0; padding: 6px; gap: 0; }
+  #btn-active-jobs-pill { display: none; }
+  .review-pane .artifact-preview { min-height: 6rem; }
+}
+@media (max-width: 760px) {
+  .journey, .training-fields { grid-template-columns: minmax(0, 1fr); }
+  .training-form, .training-materials, .material-dropzone { padding: 16px; }
+  .training-metrics { grid-template-columns: repeat(2, 1fr); }
+  .welcome::after { display: none; }
+  .training-submit .btn { flex: 1; }
 }

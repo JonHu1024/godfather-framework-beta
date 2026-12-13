@@ -167,6 +167,10 @@ def test_local_backend_parses_step_lines():
     backend = backend_registry.LocalBackend()
     parsed = backend.parse_log_line('{"event": "step", "step": 10, "loss": 0.5}')
     assert parsed["metrics"]["loss"] == 0.5
+    assert parsed["message"] == "step 10 loss=0.5"
+    summary = backend.parse_log_line('{"event":"step","step":10,"train_loss":0.0}')
+    assert summary["message"] == "step 10 train_loss=0.0"
+    assert backend.parse_log_line('{"event":"step","step":2}')["message"] == "step 2"
     fatal = backend.parse_log_line('{"event": "fatal", "message": "boom"}')
     assert fatal["level"] == "error"
 
@@ -220,6 +224,8 @@ def test_runner_completes_and_records_metrics(ctx, project, tmp_path, monkeypatc
             return [sys.executable, str(script), str(output_dir)]
 
         def parse_log_line(self, line):
+            # 收到进度时日志已可读，即使随后中断也能诊断。
+            assert line in (tmp_path / "run" / "train.log").read_text(encoding="utf-8")
             return backend_registry.LocalBackend().parse_log_line(line)
 
         def env_for_run(self):
@@ -550,6 +556,60 @@ def test_expired_lock_is_taken_over(ctx, project):
 # --------------------------------------------------------------------------
 # 训练脚本：标签掩码（回归：截断不能把答案切掉）
 # --------------------------------------------------------------------------
+def test_encode_pair_reserves_eos_and_context():
+    from godfather.training.scripts.train_local import encode_pair
+
+    class Tokenizer:
+        eos_token_id = 0
+
+        def __call__(self, text, add_special_tokens=False):
+            return {"input_ids": list(map(ord, text))}
+
+    encode = Tokenizer()
+    ids, labels, cut = encode_pair(encode, "abcd", "xy", max_len=5)
+    assert cut and ids == [99, 100, 120, 121, 0]
+    assert labels == [-100, -100, 120, 121, 0]
+    assert encode_pair(encode, "d", "xy\0", max_len=4) == ([100, 120, 121, 0], [-100, 120, 121, 0], False)
+    assert encode_pair(encode, "d", "xy", max_len=3) == ([], [], True)
+    assert encode_pair(encode, "d", "xyz", max_len=3) == ([], [], True)
+    assert encode_pair(encode, "", "xy", max_len=5) == ([], [], False)
+
+
+def test_sample_filtering_and_teacher_use_same_complete_inputs():
+    from godfather.training.scripts.train_local import prepare_samples
+
+    class Tokenizer:
+        eos_token_id = 0
+        chat_template = "test"
+
+        def apply_chat_template(self, messages, **kwargs):
+            return messages[-1]["content"]
+
+        def __call__(self, text, add_special_tokens=False):
+            return {"input_ids": list(map(ord, text))}
+
+    def sample(group, user, answer):
+        return {
+            "id": user, "source_group_id": group,
+            "messages": [{"role": "user", "content": user}, {"role": "assistant", "content": answer}],
+        }
+
+    samples, reviews, stats = prepare_samples(Tokenizer(), [
+        sample("a", "hi", "ab"), sample("a", "ho", "ab"), sample("b", "bye", "cd"),
+        sample("c", "hi", "12345"), sample("a", "cropped", "x"), sample("d", "hi", " "), sample("e", "ok", "yes"),
+    ], max_len=6, review_limit=5)
+    assert len(samples) == stats["samples"] == 5
+    assert stats["skipped_samples"] == 2
+    assert stats["dropped_empty_answer_samples"] == stats["dropped_oversized_answer_samples"] == 1
+    # 3 + 2 + EOS 刚好容纳，无需裁剪。
+    assert stats["truncated_samples"] == 1
+    assert [entry[1] for entry in reviews] == ["hi", "bye", "ok"]
+    for idx, _, user, answer in reviews:
+        tokens, start = samples[idx]
+        assert tokens[:start].tolist() == list(map(ord, user))
+        assert tokens[start:].tolist() == [*map(ord, answer), 0]
+
+
 def test_encode_pair_keeps_answer_tokens():
     """回归测试：序列超长时必须截断 prompt 开头，而不是把答案切掉。
 

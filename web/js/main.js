@@ -119,7 +119,7 @@ async function loadMetadata() {
   const select = document.getElementById("project-select");
   clear(select);
   if (!list.length) {
-    select.append(h("option", { value: "" }, "暂无项目（点击右侧新建）"));
+    select.append(h("option", { value: "" }, "暂无项目"));
     setCurrentProject("");
   } else {
     const exists = list.some((p) => p.id === state.currentProjectId);

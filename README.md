@@ -1,12 +1,15 @@
 # Godfather
 
-Godfather 是一个**本地小模型微调工作台**。你不用自己拼一堆零碎脚本——从导入原始材料、挑出/改好训练数据、冻结切分版本、本地 QLoRA 微调，到导出 GGUF 挂进 Ollama 并与原模型同场比对，整条链路都在一个带 Web 界面的本地服务里跑完。
+Godfather 是一个**本地小模型微调工作台**。在网页里导入材料，选择本地模型，先试跑 3 步，再开始训练。开启抽检后，系统会把需要人确认的结果放到「待决策」。修正材料后就可以再训一轮。
+
+[安装与启动](#五分钟跑起来) · [第一次训练](#日常使用四步走) · [Agent 接口](#给-agent-或自动化脚本调用) · [GPU 实测与局限](docs/09-beta-verification.md)
 
 目前内置两类开箱即用的任务包：
 
 - **通用微调（`general_sft`）**：面向问答、分类、摘要、代码或结构化抽取等任意文本任务，支持直接导入已审核的 JSONL，也支持导入原始语料后由教师模型润色或合成。
 - **Markdown → LaTeX（`markdown_to_latex`）**：专门处理科研/中文排版场景，自带确定性规则与 Pandoc 转换、沙箱化 XeLaTeX 编译出 PDF、原稿/产物对照批注与局部修补。
-- **Cordis 插件扩展**：底层按轻量化 IoC 微内核设计，想加新的任务场景或模型提供方，往 `plugins/` 里放一个带 `apply(ctx)` 的 `.py` 文件就能在页面里热插拔挂载，不用改框架主代码。
+
+需要接入新的任务或模型提供方时，可以[编写 Cordis 插件](plugins/README.md)。
 
 ![Godfather 系统架构全景](docs/img/01-架构全景.png)
 
@@ -60,7 +63,7 @@ uv pip install --torch-backend cu132 "torch==2.15.0+cu132" -e ".[train,qlora]"
 .\.venv\Scripts\python.exe -c "import torch; print(torch.__version__, torch.cuda.is_available())"
 ```
 
-只用 CPU 时，运行 `uv pip install --torch-backend cpu -e ".[train]"`，再在「训练设置」选择「CPU · LoRA」。GPU 用户可按系统和驱动选择 CUDA 构建。[PyTorch 安装选项](https://pytorch.org/get-started/locally/)
+只用 CPU 时，运行 `uv pip install --torch-backend cpu -e ".[train]"`，在训练页的「计算设备」选择「CPU · LoRA」。GPU 用户可按系统和驱动选择 CUDA 构建。[PyTorch 安装选项](https://pytorch.org/get-started/locally/)
 
 补充工具按需安装：
 
@@ -85,9 +88,12 @@ flowchart LR
 1. **新建项目**：左上角点「新建项目」，选「通用微调」或「Markdown → LaTeX」。
 2. **导入材料**（左侧 **「材料」**）：支持一次导入多个文件或整个文件夹。
    - 通用微调项目直接传带答案的 `.jsonl` / `.json` / `.csv` / 文本。
-   - Markdown → LaTeX 项目里，同目录同名的 `.md` 与 `.tex` 会自动配对，也可以展开节点点「关联 TeX」手动指定，或者在没有配对 TeX 时由系统自动转换、检查通过后入库；参考样例与训练材料分开存放。
-3. **试跑与正式训练**（左侧 **「训练」**）：填好包含 `config.json` 与 `.safetensors` 权重的本地基座目录，建议先点「试跑 3 步」确认环境、显存和 loss 正常，再点「开始训练」。每轮默认基于当前累计的可用材料重新组织数据快照并训练。
-4. **审核与局部纠偏**（**「待决策」** / **「批注工作台」**）：训练后可自动抽检模型输出；教师拿不准的样例或转换有疑问的材料会流转到「待决策」，也可在「批注工作台」边看原稿边对 PDF 框选或划词标记缺陷，补充/修好材料后再跑下一轮。
+   - Markdown → LaTeX 项目里，同目录的 `讲义.md` 和 `讲义.tex` 会自动配对。展开文档可「关联 TeX」或「更换 TeX」。配对的 TeX 是训练答案，单独导入的「参考样例」只供对照。没有配对时，系统会尝试转换并检查结果。
+   - 导入时可在工作区切换页面，完成后回到「材料」检查失败项。勾选多个文件或点「全选」后可「批量删除」。已冻结的训练快照仍保留。
+3. **试跑与正式训练**（左侧 **「训练」**）：填好包含 `config.json` 与 `.safetensors` 权重的本地基座目录，建议先点「试跑 3 步」确认环境、显存和 loss 正常，再点「开始训练」。每轮默认从基座模型开始，使用当前项目累计的可用材料。页面会显示有效样本、训练损失和用时。若提示答案过长，请增大「训练设置」中的最大序列长度，或将原文和对应答案一起拆分。
+4. **审核与修正**。在「待决策」对照原文、参考答案和模型输出。结果正确就点「无需修改」，有问题就描述缺陷并点「保存缺陷」。需要标出具体位置时，在「批注工作台」框选 PDF 区域或划选 TeX 源码。保存意见不会自动改写训练答案，请先更换 TeX 或重新导入修正后的语料，再开始下一轮。
+
+> 抽检每轮最多查看 5 条训练样本。想知道模型能否处理新文档，请用未参与训练的材料做[配对评测](docs/08-m1-training.md)。[本次 Beta 验证](docs/09-beta-verification.md)记录了单卡训练、留出样本对比和教师误报情况。
 
 需要精细调超参数、对比基线、导出 Ollama 模型或手动冻结快照，展开左侧 **「高级工具」** 里的「转换规则」「训练数据版本」「模型与评测」；在 **「设置 → 模型接入」** 配置本地 Ollama 或 DeepSeek / 百炼 / Kimi / 智谱 / vLLM 等教师 API。
 
@@ -104,8 +110,10 @@ flowchart LR
 | 批量删除材料 | `POST /api/projects/{id}/materials/batch-delete`（传 `items: [{kind, id}]`） |
 | 批量生成预览 | `POST /api/projects/{id}/generations/batch`（传 `document_ids` 与 `mode`） |
 | 启动一轮材料准备+训练+抽检 | `POST /api/projects/{id}/rounds`（传 `base_model`、`mode`=`smoke`/`train`、`review`） |
+| 快速查看材料数、配对数和近期轮次摘要 | `GET /api/projects/{id}/rounds/overview`，按需用 `GET /api/jobs/{job_id}` 读取材料明细 |
 | 查看轮次进度或订阅事件 | `GET /api/projects/{id}/rounds` 或 `GET /api/events?project_id={id}` |
 | 读取待人工确认的问题 | `GET /api/projects/{id}/questions` |
+| 对已保存的预测重试教师审核 | `POST /api/projects/{id}/rounds/{run_id}/feedback`，可能再次产生教师调用费用 |
 
 细粒度直接导入已审核 JSONL、训练前预检（`POST /api/training/preflight`）及完整 PowerShell 自动化脚本见 [训练、导出、评测与 Agent 调用](docs/08-m1-training.md)。
 
@@ -115,7 +123,7 @@ flowchart LR
 
 ```powershell
 uv pip install -e ".[dev]"
-.\.venv\Scripts\python.exe -m pytest
+.\.venv\Scripts\python.exe -m pytest -W error
 .\.venv\Scripts\ruff.exe check .
 ```
 
@@ -128,5 +136,6 @@ uv pip install -e ".[dev]"
 | [系统架构、数据模型与鉴权](docs/01-architecture.md) | Cordis 微内核、SQLite 核心表、防泄漏并查集、LAN 鉴权与安全边界 |
 | [任务包与 Windows 安全沙箱](docs/04-taskpack-latex.md) | `markdown_to_latex` 与 `general_sft` 流水线、四层校验、AppContainer 沙箱与 TeX/CUDA 排障 |
 | [训练、导出、评测与 Agent 调用](docs/08-m1-training.md) | 一键轮次与高级训练链路、GGUF 导出踩坑、配对评测口径、开训核查清单与 PowerShell 示例 |
+| [Beta 实测记录](docs/09-beta-verification.md) | GPU 配置、训练与留出结果、教师审核误报、验证范围 |
 | [外部插件开发说明](plugins/README.md) | 如何在 `./plugins/` 下编写热插拔 Cordis 任务包 |
 | [LaTeX 模板覆盖说明](config/templates/README.md) | 如何在 `./config/templates/` 自定义导言区模板 |

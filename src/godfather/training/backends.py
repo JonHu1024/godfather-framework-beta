@@ -145,7 +145,12 @@ class LocalBackend(TrainingBackend):
             return None
         event = payload.get("event")
         if event == "step":
-            return {"level": "info", "message": f"step {payload.get('step')} loss={payload.get('loss')}", "metrics": payload}
+            message = f"step {payload.get('step')}"
+            # Trainer 最后一条记录包含整轮平均损失，不能当作最后一步的损失。
+            for key in ("loss", "train_loss"):
+                if payload.get(key) is not None:
+                    message += f" {key}={payload[key]}"
+            return {"level": "info", "message": message, "metrics": payload}
         if event == "log":
             return {"level": payload.get("level", "info"), "message": payload.get("message", "")}
         if event == "fatal":

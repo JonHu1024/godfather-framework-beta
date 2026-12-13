@@ -46,7 +46,9 @@ def test_bug01_windows_compiler_environment_preserves_essential_vars(monkeypatch
 def test_bug02_training_env_sets_utf8_and_preserves_windows_vars(monkeypatch):
     monkeypatch.setenv("TEMP", "C:\\Temp")
     monkeypatch.setenv("SystemRoot", "C:\\Windows")
+    monkeypatch.setenv("PYTHONPATH", "unrelated")
     env = TrainingBackend.env_for_run()
+    assert (Path(env["PYTHONPATH"]) / "godfather/training/scripts/train_local.py").is_file()
     assert env["PYTHONUTF8"] == "1"
     assert env["TEMP"] == "C:\\Temp"
     assert env["SystemRoot"] == "C:\\Windows"

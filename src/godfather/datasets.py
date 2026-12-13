@@ -164,17 +164,36 @@ def _cluster_groups_by_content(groups: dict[str, list[dict]]) -> list[set[str]]:
     return list(clusters.values())
 
 
+# 快照与工作区共用删除过滤条件。按主键查源文件，避免每条样本都扫描所有已删除材料。
+_VISIBLE_EXAMPLES = """
+    AND NOT EXISTS (
+        SELECT 1 FROM source_documents s
+        WHERE s.id=e.source_group_id AND s.project_id=e.project_id AND s.status='removed'
+    )
+    AND NOT EXISTS (
+        SELECT 1 FROM documents d JOIN source_documents s ON s.id=d.source_document_id
+        WHERE d.id=substr(e.source_group_id, 1, instr(e.source_group_id || ':', ':') - 1)
+        AND s.project_id=e.project_id AND s.status='removed'
+    )
+    AND NOT EXISTS (
+        SELECT 1 FROM artifacts a WHERE a.id=json_extract(e.teacher_json,'$.artifact_id')
+        AND a.project_id=e.project_id AND json_extract(a.meta_json,'$.removed')=1
+    )
+"""
+
+
+def count_accepted_examples(db: Database, project_id: str) -> int:
+    return db.scalar(
+        "SELECT count(*) FROM training_examples e WHERE e.project_id=? AND e.status='accepted' " + _VISIBLE_EXAMPLES,
+        (project_id,),
+    )
+
+
 def collect_examples(db: Database, project_id: str, *, statuses: tuple[str, ...] = ("accepted",)) -> list[dict]:
     placeholders = ",".join("?" for _ in statuses)
     return db.query_all(
         f"SELECT e.* FROM training_examples e WHERE e.project_id = ? AND e.status IN ({placeholders}) "
-        "AND NOT EXISTS (SELECT 1 FROM source_documents s WHERE s.project_id=e.project_id "
-        "AND s.status='removed' AND (s.id=e.source_group_id OR EXISTS "
-        "(SELECT 1 FROM documents d WHERE d.source_document_id=s.id "
-        "AND (d.id=e.source_group_id OR substr(e.source_group_id, 1, length(d.id)+1)=d.id||':')))) "
-        "AND NOT EXISTS (SELECT 1 FROM artifacts a WHERE a.id=json_extract(e.teacher_json,'$.artifact_id') "
-        "AND a.project_id=e.project_id AND json_extract(a.meta_json,'$.removed')=1) "
-        "ORDER BY e.created_at",
+        + _VISIBLE_EXAMPLES + " ORDER BY e.created_at",
         (project_id, *statuses),
     )
 

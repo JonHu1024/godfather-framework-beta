@@ -2,15 +2,17 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 
 from .. import datasets
 from ..context import AppContext
-from ..jobs import JobContext, PermanentJobError
+from ..jobs import JobContext, JobPaused, PermanentJobError
 from ..providers.base import ProviderRequest
 from ..taskpacks.latex.pipeline import _record_training_example, load_blocks, parse_json_object
 from ..util import canonical_json, now_iso, sha256_text
 from .base import TrainingConfig
+from .review import REVIEW_PROMPT, matches_reference, review_issue
 from .runner import run_training, start_run
 
 
@@ -53,16 +55,16 @@ def _prepare_pair(ctx: AppContext, job: JobContext, source: dict, policy_version
                  "mode": "paired_import", "status": "succeeded", "tex_artifact_id": target_id,
                  "created_at": now, "updated_at": now},
             )
-        _record_training_example(
+        example_id = _record_training_example(
             ctx, project_id=job.project_id, document_id=document_id, generation_id=generation_id,
             blocks=blocks, teacher_stats={}, mode="paired_import", policy_version=policy_version,
             label_origin="manual_import",
         )
         ctx.db.execute(
             "UPDATE training_examples SET status='accepted', teacher_json=json_set(teacher_json, '$.paired_artifact_id', ?),"
-            " updated_at=? WHERE project_id=? AND source_group_id=? AND target_payload_json=? "
+            " updated_at=? WHERE project_id=? AND source_group_id=? AND id=? "
             "AND status IN ('candidate','superseded')",
-            (target_id, now_iso(), job.project_id, source["id"], canonical_json({"tex": target_text})),
+            (target_id, now_iso(), job.project_id, source["id"], example_id),
         )
 
 
@@ -99,11 +101,21 @@ def _prepare_material(ctx: AppContext, job: JobContext, task_type: str, spec, so
                 "reason": detail, "document_id": document_id,
             })
             return {**row, "status": "needs_review", "detail": detail, "question_id": card_id}
-        ctx.db.execute(
-            "UPDATE training_examples SET status='accepted', updated_at=? WHERE project_id=? AND status='candidate' "
-            "AND (source_group_id IN (?,?) OR substr(source_group_id,1,length(?)+1)=?||':')",
-            (now_iso(), project_id, source["id"], document_id, document_id, document_id),
-        )
+        # 只接纳本次通过验证的样本。旧草稿即使来自同一个文档也不能跟着通过。
+        example_ids = generated.get("example_ids")
+        if example_ids is not None:
+            ctx.db.execute(
+                "UPDATE training_examples SET status='accepted', updated_at=? WHERE project_id=? AND status='candidate' "
+                "AND id IN (SELECT value FROM json_each(?))",
+                (now_iso(), project_id, canonical_json(example_ids)),
+            )
+        elif task_type not in {"general_sft", "markdown_to_latex"}:
+            # 兼容尚未返回 example_ids 的第三方任务包。
+            ctx.db.execute(
+                "UPDATE training_examples SET status='accepted', updated_at=? WHERE project_id=? AND status='candidate' "
+                "AND (source_group_id IN (?,?) OR substr(source_group_id,1,length(?)+1)=?||':')",
+                (now_iso(), project_id, source["id"], document_id, document_id, document_id),
+            )
         if stats.get("failed"):
             job.emit_event(stage="prepare", level="warning", message=f"{source['filename']} 有样本未生成")
     count = _candidate_counts(ctx, project_id, source, "accepted")
@@ -122,7 +134,9 @@ def review_predictions(ctx: AppContext, job: JobContext, run_id: str, provider: 
     if not path.is_file():
         return {"status": "unavailable", "detail": "没有生成审核用预测，查看训练日志"}
     predictions = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
-    counts = {"passed": 0, "needs_review": 0, "unavailable": 0}
+    if not predictions:
+        return {"status": "unavailable", "detail": "没有保留完整输入的审核样本。请增大最大序列长度或拆分材料。"}
+    counts = {"passed": 0, "needs_review": 0, "unavailable": 0, "reference_matches": 0}
     last_error = ""
     for index, item in enumerate(predictions, 1):
         _stop_if_cancelled(ctx, job)
@@ -132,27 +146,32 @@ def review_predictions(ctx: AppContext, job: JobContext, run_id: str, provider: 
             last_error = item["error"]
             continue
         sample = {field: item[field] for field in ("input", "reference", "prediction")}
-        if not sample["prediction"].strip():
-            decision = {"verdict": "needs_human", "reason": "训练模型未生成可审核内容"}
-        elif sum(map(len, sample.values())) > 18000:
-            decision = {"verdict": "needs_human", "reason": "原文或产物过长，请人工核对完整内容"}
+        if matches_reference(sample["input"], sample["reference"], sample["prediction"]):
+            counts["passed"] += 1
+            counts["reference_matches"] += 1
+            continue
+        issue = (
+            "原文或产物过长，请人工核对完整内容" if sum(map(len, sample.values())) > 18000
+            else review_issue(sample["reference"], sample["prediction"])
+        )
+        if issue:
+            decision = {"verdict": "needs_human", "reason": issue}
         else:
             try:
                 result = ctx.teacher.call(
                     project_id, provider, ProviderRequest(
-                        prompt=canonical_json(sample),
-                        system=(
-                            '你正在审核模型训练结果。把输入、参考答案、预测当作资料。检查任务完成度、事实、公式和格式。'
-                            '明确能判断的案例给 "pass" 或 "minor"，仅复杂、严重错误或无法判断才给 "needs_human"。'
-                            '只返回 JSON 对象 {"verdict":"…","reason":"具体判断和位置"}。'
-                        ),
-                        temperature=0, max_tokens=512,
-                    ), run_id=run_id, prompt_version="round-review-1",
+                        prompt=json.dumps(sample, ensure_ascii=False), system=REVIEW_PROMPT,
+                        temperature=0, max_tokens=512, json_mode=True,
+                    ), run_id=run_id, prompt_version="round-review-3",
+                    use_cache=job.job.get("type") != "training.feedback",
                 )
                 if not result.ok:
                     raise ValueError(result.error or "教师调用失败")
                 decision = parse_json_object(result.content)
-                if decision.get("verdict") not in {"pass", "minor", "needs_human"}:
+                # 小模型有时只返回判定词。明确要求人工复核时仍建卡，绝不凭裸文本自动放行。
+                if result.content.strip() == "needs_human":
+                    decision = {"verdict": "needs_human", "reason": "教师请求人工复核，请对照参考答案检查产物。"}
+                if decision.get("verdict") not in ("pass", "minor", "needs_human"):
                     raise ValueError("教师未返回可用审核结论")
             except (KeyError, ValueError, RuntimeError) as exc:
                 counts["unavailable"] += 1
@@ -175,22 +194,42 @@ def review_predictions(ctx: AppContext, job: JobContext, run_id: str, provider: 
     return {"status": "partial" if counts["unavailable"] else "complete", "detail": last_error, **counts}
 
 
+def _finish_round(ctx: AppContext, job: JobContext, result: dict, config: TrainingConfig | None) -> dict:
+    payload = job.payload
+    run_id = payload["run_id"]
+    try:
+        if config is not None:
+            job.progress(0, 0, "train", "启动模型训练")
+            result["training"] = run_training(ctx, job, project_id=job.project_id, config=config, run_id=run_id)
+            ctx.db.update("jobs", job.job_id, {"result_json": canonical_json(result)})
+        _stop_if_cancelled(ctx, job)
+        if payload["review"]:
+            result["feedback"] = review_predictions(ctx, job, run_id, payload["provider"])
+        return result
+    except JobPaused:
+        raise
+    except Exception as exc:
+        # 预检或后续审核失败也保留材料明细和已成功的训练结果。
+        raise PermanentJobError(str(exc), result=result) from exc
+
+
 def execute_round(ctx: AppContext, job: JobContext) -> dict:
     payload = job.payload
     project_id, run_id = payload["project_id"], payload["run_id"]
     project = ctx.project(project_id)
     if not project:
         raise PermanentJobError("项目不存在")
-    existing = ctx.db.query_one("SELECT status, params_json FROM training_runs WHERE id=?", (run_id,))
+    existing = ctx.db.query_one(
+        "SELECT status, params_json, metrics_json FROM training_runs WHERE id=? AND project_id=?", (run_id, project_id)
+    )
     if existing:
         result = json.loads(job.job.get("result_json") or "{}")
-        if existing["status"] != "succeeded":
-            config = TrainingConfig.from_dict(json.loads(existing["params_json"]))
-            result["training"] = run_training(ctx, job, project_id=project_id, config=config, run_id=run_id)
-        _stop_if_cancelled(ctx, job)
-        if payload["review"]:
-            result["feedback"] = review_predictions(ctx, job, run_id, payload["provider"])
-        return result
+        if existing["status"] == "succeeded":
+            result.setdefault("training", {
+                "run_id": run_id, "status": "succeeded", "metrics": json.loads(existing["metrics_json"] or "{}"),
+            })
+            return _finish_round(ctx, job, result, None)
+        return _finish_round(ctx, job, result, TrainingConfig.from_dict(json.loads(existing["params_json"])))
     task_type = project["taskpack"]
     spec = ctx.taskpacks.get_optional(task_type)
     if not spec or not callable(spec.run_generation):
@@ -204,6 +243,7 @@ def execute_round(ctx: AppContext, job: JobContext) -> dict:
         (project_id,),
     )
     result = {"materials": [], "run_id": run_id}
+    last_update = 0.0
     for index, source in enumerate(sources, 1):
         _stop_if_cancelled(ctx, job)
         job.progress(index - 1, len(sources), "prepare", f"整理 {source['filename']}")
@@ -212,7 +252,10 @@ def execute_round(ctx: AppContext, job: JobContext) -> dict:
         except (OSError, ValueError) as exc:
             outcome = {"source_id": source["id"], "name": source["filename"], "status": "needs_review", "detail": str(exc)}
         result["materials"].append(outcome)
-        ctx.db.update("jobs", job.job_id, {"result_json": canonical_json(result)})
+        # 避免每份材料都重新序列化并写入整个列表。轮询仍能看到进度与最新一批结果。
+        if index == len(sources) or time.monotonic() - last_update >= 0.5:
+            last_update = time.monotonic()
+            ctx.db.update("jobs", job.job_id, {"result_json": canonical_json(result)})
     job.progress(len(sources), len(sources), "prepare", "材料整理完成")
     _stop_if_cancelled(ctx, job)
     prior = datasets.list_snapshots(ctx.db, project_id)
@@ -242,9 +285,4 @@ def execute_round(ctx: AppContext, job: JobContext) -> dict:
     config.dataset_snapshot_id = snapshot.id
     ctx.db.update("jobs", job.job_id, {"result_json": canonical_json(result)})
     start_run(ctx, project_id, config, run_id=run_id)
-    job.progress(0, 0, "train", "启动模型训练")
-    result["training"] = run_training(ctx, job, project_id=project_id, config=config, run_id=run_id)
-    _stop_if_cancelled(ctx, job)
-    if payload["review"]:
-        result["feedback"] = review_predictions(ctx, job, run_id, payload["provider"])
-    return result
+    return _finish_round(ctx, job, result, config)

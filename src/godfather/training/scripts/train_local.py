@@ -16,6 +16,7 @@ import json
 import math
 import sys
 import time
+from array import array
 from pathlib import Path
 from typing import Any
 
@@ -46,40 +47,67 @@ def dtype_kwargs(dtype) -> dict:
     return {"torch_dtype": dtype}
 
 
-
 def encode_pair(tokenizer, prompt_text: str, answer_text: str, max_len: int) -> tuple[list[int], list[int], bool]:
-    """把 (prompt, answer) 编码成 (input_ids, labels, truncated)。
-
-    只从答案上计算 loss；序列超长时截断 **prompt 的开头**（保留靠近答案的部分），
-    否则答案会被切掉，训练会"成功但没有任何监督信号"（loss 恒为 0）。
-    """
-    prompt_ids = tokenizer(prompt_text, add_special_tokens=False)["input_ids"]
-    answer_ids = tokenizer(answer_text, add_special_tokens=False)["input_ids"] if answer_text else []
-    truncated = False
-
+    """只裁剪提示词左侧。无法容纳完整答案和至少一个条件 token 时返回空序列。"""
+    if not answer_text.strip():
+        return [], [], False
+    answer_ids = list(tokenizer(answer_text, add_special_tokens=False)["input_ids"])
     if not answer_ids:
-        # 空答案的样本没有可学的目标：交给调用方剔除。
-        # 绝不能拿 prompt 的最后一个 token 当监督目标 —— 那等于教模型
-        # "把输入的最后一个字符抄出来"，会污染正常样本。
-        return list(prompt_ids), [-100] * len(prompt_ids), truncated
-
-    if len(prompt_ids) + len(answer_ids) > max_len:
-        keep = max(0, max_len - len(answer_ids))
-        if keep < len(prompt_ids):
-            prompt_ids = prompt_ids[-keep:] if keep else []
-            truncated = True
-        answer_ids = answer_ids[: max(0, max_len - len(prompt_ids))]
-
-    # 答案末尾补结束符：没有结束符，模型在推理时会一路生成到上限，
-    # 既拖慢评测又拉低质量。
+        return [], [], False
     eos_id = getattr(tokenizer, "eos_token_id", None)
-    if isinstance(eos_id, int) and eos_id >= 0 and (not answer_ids or answer_ids[-1] != eos_id):
-        answer_ids = list(answer_ids) + [eos_id]
+    if isinstance(eos_id, int) and eos_id >= 0 and answer_ids[-1] != eos_id:
+        answer_ids.append(eos_id)
+    keep = max_len - len(answer_ids)
+    if keep < 1:
+        # 因果语言模型会平移标签。既不能去掉整个提示词，也不能教模型在半截答案后停止。
+        return [], [], True
+    prompt_ids = tokenizer(prompt_text, add_special_tokens=False)["input_ids"]
+    if not prompt_ids:
+        return [], [], False
+    prompt_tail = list(prompt_ids[-keep:])
+    return prompt_tail + answer_ids, [-100] * len(prompt_tail) + answer_ids, len(prompt_ids) > keep
 
-    input_ids = list(prompt_ids) + list(answer_ids)
-    labels = [-100] * len(prompt_ids) + list(answer_ids)
-    return input_ids, labels, truncated
 
+def prepare_samples(tokenizer, records, max_len: int, review_limit: int):
+    """一次分词，缓存紧凑的 token 与标签起点。审核仅抽取有完整上下文的不同来源。"""
+    samples = []
+    candidates = {}
+    empty = oversized = cropped = 0
+    for record in records:
+        messages = {m["role"]: m["content"] for m in record["messages"]}
+        system, user, answer = (messages.get(role, "") for role in ("system", "user", "assistant"))
+        if getattr(tokenizer, "chat_template", None):
+            prompt_text = tokenizer.apply_chat_template(
+                [{"role": "system", "content": system}, {"role": "user", "content": user}],
+                tokenize=False, add_generation_prompt=True,
+            )
+        else:
+            prompt = f"{system}\n\n{user}" if system else user
+            prompt_text = PROMPT_TEMPLATE.format(prompt=prompt, answer="")
+
+        ids, labels, truncated = encode_pair(tokenizer, prompt_text, answer, max_len)
+        if not ids:
+            if truncated:
+                oversized += 1
+            else:
+                empty += 1
+            continue
+        start = next(i for i, label in enumerate(labels) if label != -100)
+        samples.append((array("I", ids), start))
+        if truncated:
+            cropped += 1
+        elif review_limit:
+            group = record.get("source_group_id") or record["id"]
+            candidates.setdefault(group, (len(samples) - 1, record["id"], user, answer))
+
+    pool = list(candidates.values())
+    count = min(len(pool), review_limit)
+    review = [pool[i * len(pool) // count] for i in range(count)]
+    stats = {
+        "samples": len(samples), "truncated_samples": cropped, "skipped_samples": empty + oversized,
+        "dropped_empty_answer_samples": empty, "dropped_oversized_answer_samples": oversized,
+    }
+    return samples, review, stats
 
 
 def main() -> int:
@@ -102,6 +130,7 @@ def main() -> int:
             AutoTokenizer,
             Trainer,
             TrainingArguments,
+            set_seed,
         )
     except Exception as exc:
         log(f"依赖缺失：{type(exc).__name__}: {exc}", level="error")
@@ -160,66 +189,31 @@ def main() -> int:
 
     # ---- 数据 ----
     train_file = dataset_dir / f"{config.get('train_split', 'train')}.jsonl"
-    records = []
-    for line in train_file.read_text(encoding="utf-8").splitlines():
-        if line.strip():
-            records.append(json.loads(line))
-    if not records:
-        log(f"训练集为空：{train_file}", level="error")
-        emit({"event": "fatal", "message": "训练集为空"})
-        return 3
-    log(f"训练样本：{len(records)} 条")
-
     max_len = int(config.get("max_seq_length", 2048))
-
-    def render(record: dict) -> tuple[str, str]:
-        messages = record.get("messages", [])
-        system = next((m["content"] for m in messages if m.get("role") == "system"), "")
-        user = next((m["content"] for m in messages if m.get("role") == "user"), "")
-        answer = next((m["content"] for m in messages if m.get("role") == "assistant"), "")
-        prompt = f"{system}\n\n{user}" if system else user
-        if has_chat_template:
-            prompt_text = tokenizer.apply_chat_template(
-                [{"role": "system", "content": system}, {"role": "user", "content": user}],
-                tokenize=False,
-                add_generation_prompt=True,
-            )
-            full_text = prompt_text + answer
-        else:
-            prompt_text = PROMPT_TEMPLATE.format(prompt=prompt, answer="")
-            full_text = PROMPT_TEMPLATE.format(prompt=prompt, answer=answer)
-        return prompt_text, full_text
-
-    # 按样本下标去重统计：同一个样本会被每个 epoch 访问一次，
-    # 直接累加会把数量放大到 epoch 倍。
-    truncated_samples: set[int] = set()
-    skipped_samples: set[int] = set()
+    review_limit = int((config.get("extra") or {}).get("review_samples", 0))
+    with train_file.open(encoding="utf-8") as stream:
+        records = (json.loads(line) for line in stream if line.strip())
+        samples, reviews, stats = prepare_samples(tokenizer, records, max_len, review_limit)
+    log(
+        f"分词预检：可用 {len(samples)} 条，提示词裁剪 {stats['truncated_samples']} 条，"
+        f"跳过空样本 {stats['dropped_empty_answer_samples']} 条，答案过长 {stats['dropped_oversized_answer_samples']} 条",
+        level="warning" if stats["skipped_samples"] or stats["truncated_samples"] else "info",
+    )
+    if not samples:
+        msg = "没有可用的训练样本，请检查输入和答案是否为空。"
+        if stats["dropped_oversized_answer_samples"]:
+            msg = f"没有可用样本。完整答案和提示词无法放入 {max_len} 个 token，请增大最大序列长度或拆分材料。"
+        emit({"event": "fatal", "message": msg})
+        return 3
 
     class SFTDataset(TorchDataset):
-        """按 prompt / answer 分开编码：
-
-        只从**答案**上计算 loss。序列超长时截断 prompt 的开头（保留靠近答案的部分），
-        而不是截断整段文本的尾部 —— 否则答案会被切掉，训练会"成功但没有任何监督信号"。
-        """
-
-        def __init__(self, items: list[dict]):
-            self.items = items
-
         def __len__(self) -> int:
-            return len(self.items)
+            return len(samples)
 
         def __getitem__(self, index: int) -> dict:
-            item = self.items[index]
-            prompt_text, full_text = render(item)
-            answer_text = full_text[len(prompt_text):] if full_text.startswith(prompt_text) else ""
-            full_ids, labels, truncated = encode_pair(tokenizer, prompt_text, answer_text, max_len)
-            if truncated:
-                truncated_samples.add(index)
-            if not any(label != -100 for label in labels):
-                # 没有任何监督 token（例如目标为空）：记录下来，不静默训练空样本
-                skipped_samples.add(index)
-                return {"input_ids": full_ids or [tokenizer.eos_token_id], "labels": [-100] * len(full_ids)}
-            return {"input_ids": full_ids, "labels": labels}
+            tokens, start = samples[index]
+            ids = tokens.tolist()
+            return {"input_ids": ids, "labels": [-100] * start + ids[start:]}
 
     def collate(features: list[dict]) -> dict:
         max_length = max(len(f["input_ids"]) for f in features)
@@ -237,83 +231,10 @@ def main() -> int:
             "attention_mask": torch.tensor(attention, dtype=torch.long),
         }
 
-    # 空答案的样本要**在进数据集之前**剔除：
-    # 只在 __getitem__ 里标记的话，这条样本照样参与训练，
-    # 整个 micro-batch 没有有效 label 时 loss 会退化成 0/0（nan 会污染权重）。
-    usable_records: list[dict] = []
-    empty_answer_indices: set[int] = set()
-    for index, item in enumerate(records):
-        prompt_text, full_text = render(item)
-        answer_text = full_text[len(prompt_text):] if full_text.startswith(prompt_text) else ""
-        if not answer_text.strip():
-            empty_answer_indices.add(index)
-            continue
-        usable_records.append(item)
-    dropped_empty = len(records) - len(usable_records)
-    if dropped_empty:
-        print(f"[data] 剔除空答案样本 {dropped_empty} 条（共 {len(records)} 条）")
-    records = usable_records
-    if not records:
-        emit({"event": "fatal", "message": "没有可用的训练样本（全部为空答案）"})
-        raise SystemExit("没有可用的训练样本（全部为空答案）")
+    dataset = SFTDataset()
 
-    # 预扫描分词长度：在加载大型基座权重之前提前拦截 max_seq_length 过小导致的零有效标签/全截断异常（BUG-09）
-    precheck_records: list[dict] = []
-    max_prompt_tokens = 0
-    max_answer_tokens = 0
-    truncated_precheck = 0
-    answer_truncated_precheck = 0
-    dropped_zero_labels = 0
-    for item in records:
-        prompt_text, full_text = render(item)
-        answer_text = full_text[len(prompt_text):] if full_text.startswith(prompt_text) else ""
-        p_ids = tokenizer(prompt_text, add_special_tokens=False)["input_ids"]
-        a_ids = tokenizer(answer_text, add_special_tokens=False)["input_ids"] if answer_text else []
-        max_prompt_tokens = max(max_prompt_tokens, len(p_ids))
-        max_answer_tokens = max(max_answer_tokens, len(a_ids))
-        full_ids, labels, was_truncated = encode_pair(tokenizer, prompt_text, answer_text, max_len)
-        if was_truncated:
-            truncated_precheck += 1
-        if len(a_ids) > max_len:
-            answer_truncated_precheck += 1
-        supervised_tokens = sum(1 for lbl in labels if lbl != -100)
-        if supervised_tokens <= 0 or not full_ids:
-            dropped_zero_labels += 1
-            continue
-        precheck_records.append(item)
-
-    log(
-        f"分词预检：可用 {len(precheck_records)} 条，"
-        f"最大 prompt={max_prompt_tokens} tokens，最大 answer={max_answer_tokens} tokens，"
-        f"max_seq_length={max_len}，prompt 截断={truncated_precheck} 条，answer 超长截断={answer_truncated_precheck} 条"
-    )
-    if not precheck_records:
-        msg = (
-            f"没有可监督的训练样本：max_seq_length={max_len} 过小或样本编码后监督标签为空"
-            f"（最大 prompt={max_prompt_tokens} tokens，最大 answer={max_answer_tokens} tokens）。"
-            "请在训练配置中调大 max_seq_length 后重试。"
-        )
-        log(msg, level="error")
-        emit({"event": "fatal", "message": msg})
-        return 3
-    if answer_truncated_precheck and len(precheck_records) == answer_truncated_precheck:
-        msg = (
-            f"所有 {len(precheck_records)} 条样本的答案均超过 max_seq_length={max_len}"
-            f"（最长 answer={max_answer_tokens} tokens），提示词被完全切空，无法有效训练。"
-            f"请将 max_seq_length 调大至 {max_prompt_tokens + max_answer_tokens + 64} 以上。"
-        )
-        log(msg, level="error")
-        emit({"event": "fatal", "message": msg})
-        return 3
-    if truncated_precheck:
-        log(
-            f"提示：{truncated_precheck}/{len(precheck_records)} 条样本超出 max_seq_length={max_len}，已优先截断 prompt 开头并保留 answer",
-            level="warning",
-        )
-    records = precheck_records
-    dropped_empty += dropped_zero_labels
-
-    dataset = SFTDataset(records)
+    # Trainer 初始化时才设置随机种子会错过 LoRA 权重初始化。
+    set_seed(int(config.get("seed", 42)))
 
     # ---- 模型 ----
     load_kwargs: dict[str, Any] = {
@@ -386,6 +307,7 @@ def main() -> int:
         "weight_decay": float(config.get("weight_decay", 0.0)),
         "lr_scheduler_type": config.get("lr_scheduler_type", "cosine"),
         "logging_steps": int(config.get("logging_steps", 5)),
+        "logging_first_step": True,
         "logging_nan_inf_filter": False,
         "save_steps": int(config.get("save_steps", 100)),
         "save_total_limit": 2,
@@ -475,6 +397,8 @@ def main() -> int:
         return 4
     duration = time.time() - started
 
+    peak_memory = torch.cuda.max_memory_allocated() if device == "cuda" else None
+
     # ---- 保存适配器 ----
     adapter_dir = output_dir / "adapter"
     try:
@@ -488,28 +412,27 @@ def main() -> int:
         return 5
     tokenizer.save_pretrained(str(adapter_dir))
 
-    review_limit = (config.get("extra") or {}).get("review_samples", 0)
     if review_limit:
         model.eval()
-        records_by_source = {}
-        for item in records:
-            records_by_source.setdefault(item.get("source_group_id") or item.get("id"), item)
-        selected = list(records_by_source.values())
-        step = max(1, len(selected) // int(review_limit))
+        model.config.use_cache = True
         with (output_dir / "review_predictions.jsonl").open("w", encoding="utf-8") as review_file:
-            for item in selected[::step][:int(review_limit)]:
-                messages = item["messages"]
-                review = {"id": item["id"], "input": messages[1]["content"], "reference": messages[2]["content"]}
+            for index, example_id, user, answer in reviews:
+                review = {"id": example_id, "input": user, "reference": answer}
                 try:
-                    prompt, _ = render(item)
+                    tokens, start = samples[index]
                     device_for_input = model.get_input_embeddings().weight.device
-                    encoded = tokenizer(
-                        prompt, add_special_tokens=False, truncation=True, max_length=max_len,
-                        return_tensors="pt", return_token_type_ids=False,
-                    ).to(device_for_input)
+                    prompt = torch.tensor([tokens[:start].tolist()], dtype=torch.long, device=device_for_input)
+                    context = getattr(model.config, "max_position_embeddings", None) or max_len
+                    answer_length = len(tokens) - start
+                    budget = min(max(384, answer_length + 64), context - start)
+                    if budget < answer_length:
+                        raise ValueError("审核样本超出模型上下文长度，请拆分材料后重试")
                     with torch.inference_mode():
-                        output = model.generate(**encoded, max_new_tokens=384, do_sample=False)
-                    review["prediction"] = tokenizer.decode(output[0, encoded.input_ids.shape[1]:], skip_special_tokens=True)
+                        output = model.generate(
+                            input_ids=prompt, attention_mask=torch.ones_like(prompt),
+                            max_new_tokens=budget, do_sample=False, pad_token_id=tokenizer.pad_token_id,
+                        )
+                    review["prediction"] = tokenizer.decode(output[0, start:], skip_special_tokens=True)
                 except (ValueError, RuntimeError) as exc:
                     review["error"] = str(exc)
                     log(f"审核预测失败：{exc}", level="warning")
@@ -517,14 +440,11 @@ def main() -> int:
 
     metrics = {
         "train_loss": float(getattr(result, "training_loss", 0.0) or 0.0),
-        "truncated_samples": len(truncated_samples),
-        "skipped_samples": len(skipped_samples),
-        # 构造数据集前就被剔除的空答案样本（不进训练）
-        "dropped_empty_answer_samples": dropped_empty,
+        **stats,
         "global_step": int(trainer.state.global_step),
         "epochs": float(trainer.state.epoch or 0.0),
         "duration_seconds": round(duration, 2),
-        "samples": len(records),
+        "peak_cuda_allocated_bytes": peak_memory,
         "device": device,
         "quantization": quant_mode,
         "used_lora": used_lora,

@@ -152,6 +152,8 @@ class TrainingBackend(abc.ABC):
     def env_for_run() -> dict[str, str]:
         env = {
             "PATH": os.environ.get("PATH", ""),
+            # 子进程工作目录是模型输出目录。只传当前运行的包路径，不继承用户 PYTHONPATH。
+            "PYTHONPATH": str(Path(__file__).resolve().parents[2]),
             "PYTHONUNBUFFERED": "1",
             "PYTHONUTF8": "1",
             "TOKENIZERS_PARALLELISM": "false",

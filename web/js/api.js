@@ -241,6 +241,7 @@ export const api = {
 
   // M1 训练 / 导出 / 评测 / 模型版本
   roundOverview: (id) => readProjectData(id, "rounds/overview"),
+  prepareStudent: (id) => req(`/api/projects/${id}/rounds/prepare-student`, { method: "POST" }),
   startRound: (id, payload) => req(`/api/projects/${id}/rounds`, { method: "POST", body: payload }),
   cancelRound: (id, jobId) => req(`/api/projects/${id}/rounds/${jobId}/cancel`, { method: "POST" }),
   retryFeedback: (id, runId) => req(`/api/projects/${id}/rounds/${runId}/feedback`, { method: "POST" }),
@@ -254,8 +255,8 @@ export const api = {
     req(`/api/training/runs?project_id=${encodeURIComponent(projectId)}`, { method: "POST", body: payload }),
   cancelTrainingRun: (runId) => req(`/api/training/runs/${runId}/cancel`, { method: "POST" }),
   restartTrainingRun: (runId) => req(`/api/training/runs/${runId}/restart`, { method: "POST" }),
-  exportTrainingRun: (runId, payload) =>
-    req(`/api/training/runs/${runId}/export`, { method: "POST", body: payload }),
+  exportTrainingRun: (projectId, runId, payload) =>
+    req(`/api/training/runs/${runId}/export?project_id=${encodeURIComponent(projectId)}`, { method: "POST", body: payload }),
   startEvaluation: (projectId, payload) =>
     req(`/api/training/evaluations?project_id=${encodeURIComponent(projectId)}`, { method: "POST", body: payload }),
   evaluations: (projectId) => req(`/api/training/evaluations?project_id=${encodeURIComponent(projectId)}`),

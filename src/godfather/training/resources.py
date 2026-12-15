@@ -18,6 +18,7 @@ from typing import Any
 import httpx
 
 from ..db import Database
+from ..providers.ollama import ollama_trust_env
 from ..util import now_iso
 
 GPU_RESOURCE = "gpu"
@@ -142,7 +143,7 @@ def ollama_loaded_models(base_url: str = "http://127.0.0.1:11434", timeout: floa
     if cached and (time.time() - cached[0]) < _OLLAMA_CACHE_TTL:
         return cached[1]
     try:
-        response = httpx.get(f"{base_url.rstrip('/')}/api/ps", timeout=timeout)
+        response = httpx.get(f"{base_url.rstrip('/')}/api/ps", timeout=timeout, trust_env=ollama_trust_env(base_url))
         response.raise_for_status()
         payload = response.json()
     except Exception:

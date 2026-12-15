@@ -335,6 +335,12 @@ def test_bug09_and_bug10_snapshot_preview_and_reference_snippets(client, ctx):
 
     snippets = _load_reference_snippets(client.app.state.ctx, project_id)
     assert len(snippets) == 2
+    from godfather.policy.engine import PolicyPackage, build_teacher_prompt
+
+    prompt = build_teacher_prompt(
+        PolicyPackage("test"), block={}, context={}, preferences=[], reference_snippets=[*snippets, "原有文本样例"],
+    )
+    assert "Ref paragraph" in prompt and "section{Sample Title}" in prompt and "原有文本样例" in prompt
 
     # 试算接口 + 非法比例校验
     prev = client.post(

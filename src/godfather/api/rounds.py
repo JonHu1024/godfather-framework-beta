@@ -10,19 +10,23 @@ from pydantic import BaseModel, Field
 
 from ..context import AppContext
 from ..datasets import count_accepted_examples
+from ..training import student
 from ..training.base import TrainingConfig
 from ..util import new_id
+from .agent_reviews import summary
 from .deps import get_ctx
 
 router = APIRouter(prefix="/api/projects/{project_id}/rounds", tags=["rounds"])
 
 
 class RoundCreate(BaseModel):
-    base_model: str = Field(min_length=1)
+    base_model: str = Field(default=student.STUDENT, min_length=1)
+    reviewer: Literal["agent", "provider"] | None = None
     mode: Literal["smoke", "train"] = "train"
     device: Literal["auto", "cpu", "cuda"] = "auto"
     load_in_4bit: bool = True
     review: bool = True
+    paired_sections: bool = False
     max_seq_length: int = Field(default=2048, ge=128, le=32768)
 
 
@@ -36,11 +40,16 @@ def start_round(project_id: str, payload: RoundCreate, ctx: AppContext = Depends
         raise HTTPException(422, "当前项目不支持从材料开始训练")
     if not payload.base_model.strip():
         raise HTTPException(422, "请填写基座模型目录")
-    base = Path(payload.base_model.strip()).expanduser().resolve()
+    managed = payload.base_model.strip() == student.STUDENT
+    if managed and not student.ready(ctx.settings):
+        raise HTTPException(422, "请先准备 Qwen2.5-1.5B 训练权重")
+    base = student.directory(ctx.settings) if managed else Path(payload.base_model.strip()).expanduser().resolve()
     if not (base / "config.json").is_file() or not any(base.glob("*.safetensors")):
         raise HTTPException(422, "基座目录应包含 config.json 和 safetensors 权重")
     if payload.load_in_4bit and payload.device == "cpu":
         raise HTTPException(422, "CPU 训练需要关闭 4bit")
+    if payload.paired_sections and project["taskpack"] != "markdown_to_latex":
+        raise HTTPException(422, "按标题训练只适用于 Markdown → LaTeX 项目")
     config = TrainingConfig(
         base_model=str(base), device=payload.device, load_in_4bit=payload.load_in_4bit,
         max_seq_length=payload.max_seq_length,
@@ -48,7 +57,7 @@ def start_round(project_id: str, payload: RoundCreate, ctx: AppContext = Depends
         gradient_accumulation_steps=1 if payload.mode == "smoke" else 16,
         max_train_samples=8 if payload.mode == "smoke" else -1,
         logging_steps=1 if payload.mode == "smoke" else 5,
-        extra={"review_samples": 5 if payload.review else 0},
+        extra={"review_samples": 5 if payload.review else 0, "paired_sections": payload.paired_sections},
     )
     with ctx.db.transaction():
         if ctx.db.scalar(
@@ -60,10 +69,27 @@ def start_round(project_id: str, payload: RoundCreate, ctx: AppContext = Depends
         job = ctx.queue.submit(
             "training.round", {
                 "project_id": project_id, "run_id": run_id, "config": config.to_dict(),
+                "reviewer": payload.reviewer or ("agent" if managed else "provider"),
+                "student": student.STUDENT if managed else "",
                 "provider": ctx.settings.providers.default_teacher_provider, "review": payload.review, "mode": payload.mode,
             }, project_id=project_id, max_attempts=1,
         )
     return {"job_id": job["id"], "run_id": run_id, "status": job["status"]}
+
+
+@router.post("/prepare-student")
+def prepare_student(project_id: str, ctx: AppContext = Depends(get_ctx)) -> dict:
+    if not ctx.project(project_id):
+        raise HTTPException(404, "项目不存在")
+    with ctx.db.transaction():
+        job = ctx.db.query_one(
+            "SELECT id,project_id,status FROM jobs WHERE type='student.prepare' AND status IN ('queued','running')"
+        )
+        if job and job["project_id"] != project_id:
+            raise HTTPException(409, "其他项目正在准备共享训练权重，请稍后刷新")
+        if not job:
+            job = ctx.queue.submit("student.prepare", {}, project_id=project_id, max_attempts=1)
+    return {"job_id": job["id"], "status": job["status"]}
 
 
 @router.get("")
@@ -83,7 +109,9 @@ def _recent_rounds(ctx: AppContext, project_id: str, *, compact: bool = False) -
         f"{results}, "
         "json_extract(payload_json,'$.config.device') AS device, "
         "json_extract(payload_json,'$.config.max_seq_length') AS max_seq_length, "
+        "json_extract(payload_json,'$.config.extra.paired_sections') AS paired_sections, "
         "json_extract(payload_json,'$.review') AS review, "
+        "json_extract(payload_json,'$.reviewer') AS reviewer, json_extract(payload_json,'$.student') AS student, "
         "json_extract(payload_json,'$.run_id') AS run_id, json_extract(payload_json,'$.mode') AS mode, "
         "json_extract(payload_json,'$.config.base_model') AS base_model FROM jobs "
         "WHERE project_id=? AND type IN ('training.round','training.feedback') "
@@ -93,6 +121,21 @@ def _recent_rounds(ctx: AppContext, project_id: str, *, compact: bool = False) -
     )
     for row in rows:
         row["result"] = json.loads(row.pop("result_json") or "{}")
+        if row["reviewer"] == "agent" and row["review"]:
+            row["agent"] = summary(ctx, project_id, row["run_id"])
+            feedback = row["result"].get("feedback")
+            if feedback and "agent_pending" in feedback:
+                stats = row["agent"]
+                feedback.update(agent_pending=stats["pending"], needs_review=stats["needs_review"],
+                                passed=stats["passed"] + feedback.get("reference_matches", 0))
+                if not stats["pending"]:
+                    feedback["status"] = "partial" if feedback.get("unavailable") else "complete"
+        if row["type"] == "training.round" and row["result"].get("training", {}).get("status") == "succeeded":
+            row["export"] = ctx.db.query_one(
+                "SELECT status,error,json_extract(result_json,'$.name') AS name FROM jobs WHERE project_id=? "
+                "AND type='training.export' AND json_extract(payload_json,'$.run_id')=? ORDER BY rowid DESC LIMIT 1",
+                (project_id, row["run_id"]),
+            )
     return rows
 
 
@@ -107,7 +150,12 @@ def round_overview(project_id: str, ctx: AppContext = Depends(get_ctx)) -> dict:
     )
     if not materials["sources"]:
         materials["accepted"] = count_accepted_examples(ctx.db, project_id)
-    return {"materials": materials, "rounds": _recent_rounds(ctx, project_id, compact=True)}
+    download = ctx.db.query_one(
+        "SELECT status,progress_done,progress_total,error FROM jobs WHERE type='student.prepare' AND project_id=? "
+        "ORDER BY rowid DESC LIMIT 1", (project_id,),
+    )
+    return {"materials": materials, "rounds": _recent_rounds(ctx, project_id, compact=True),
+            "student": {"name": student.STUDENT, "ready": student.ready(ctx.settings), "download": download}}
 
 
 @router.post("/{run_id}/feedback")
@@ -119,6 +167,12 @@ def retry_feedback(project_id: str, run_id: str, ctx: AppContext = Depends(get_c
         )
         if not stored or not (Path(stored["checkpoint_path"]) / "review_predictions.jsonl").is_file():
             raise HTTPException(404, "没有可审核的训练结果")
+        if ctx.db.scalar(
+            "SELECT 1 FROM jobs WHERE project_id=? AND type='training.round' AND "
+            "json_extract(payload_json,'$.run_id')=? AND json_extract(payload_json,'$.reviewer')='agent'",
+            (project_id, run_id),
+        ):
+            raise HTTPException(409, "本轮由 Agent 审核，请从 agent-reviews 领取任务")
         if ctx.db.scalar(
             "SELECT 1 FROM jobs WHERE project_id=? AND type IN ('training.feedback','training.round') "
             "AND json_extract(payload_json,'$.run_id')=? AND status IN ('queued','running')", (project_id, run_id),

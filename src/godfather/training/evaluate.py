@@ -19,9 +19,12 @@ import httpx
 from ..context import AppContext
 from ..db import Database
 from ..jobs import JobContext
+from ..providers.ollama import ollama_trust_env
 from . import resources
 from ..util import canonical_json, new_id, now_iso
 from .datasets import build_prompt, load_snapshot_examples
+from .sections import SECTION_SYSTEM, section_examples
+from .student import STUDENT
 
 LATEX_MARKERS = ("\\section", "\\subsection", "\\begin{", "\\textbf", "\\item", "\\chapter", "\\paragraph")
 CJK_RE = re.compile(r"[\u4e00-\u9fff]")
@@ -51,7 +54,7 @@ def _normalize(text: str) -> str:
 def list_ollama_models(base_url: str) -> list[str] | None:
     """列出 Ollama 里已安装的模型；服务不可达时返回 None（不阻断评测）。"""
     try:
-        response = httpx.get(f"{base_url.rstrip('/')}/api/tags", timeout=10.0)
+        response = httpx.get(f"{base_url.rstrip('/')}/api/tags", timeout=10.0, trust_env=ollama_trust_env(base_url))
         response.raise_for_status()
         payload = response.json()
     except Exception:
@@ -74,6 +77,8 @@ def _call_ollama(
     prompt: str,
     timeout: int = 300,
     seed: int | None = None,
+    system: str = "",
+    unload: bool = False,
 ) -> tuple[str, dict]:
     options: dict = {"temperature": 0.0, "num_predict": 2048}
     # 固定种子 → 可复现（DeepInfer 的"确定性采样"）
@@ -85,9 +90,15 @@ def _call_ollama(
         "messages": [{"role": "user", "content": prompt}],
         "options": options,
     }
+    if system:
+        payload["messages"].insert(0, {"role": "system", "content": system})
+    if unload:
+        payload["keep_alive"] = 0
     started = time.time()
     try:
-        response = httpx.post(f"{base_url.rstrip('/')}/api/chat", json=payload, timeout=timeout)
+        response = httpx.post(
+            f"{base_url.rstrip('/')}/api/chat", json=payload, timeout=timeout, trust_env=ollama_trust_env(base_url)
+        )
         duration = int((time.time() - started) * 1000)
         response.raise_for_status()
         data = response.json()
@@ -200,7 +211,17 @@ def evaluate_models(
 ) -> dict:
     """在固定开发集上评测候选模型，并与基线对照。"""
     records = load_snapshot_examples(ctx.db, snapshot_id)
-    examples = [r for r in records if r.get("split") == split][:limit]
+    examples = [r for r in records if r.get("split") == split]
+    prompt_options = {}
+    if run_id and ctx.db.scalar(
+        "SELECT json_extract(params_json,'$.extra.paired_sections') FROM training_runs WHERE project_id=? AND id=?",
+        (project_id, run_id),
+    ):
+        examples, _ = section_examples(examples)
+        prompt_options["system"] = SECTION_SYSTEM
+        if not examples:
+            raise ValueError("评测集没有可靠对齐的 Markdown 和 TeX 章节。")
+    examples = examples[:limit]
     if not examples:
         raise ValueError(f"快照 {snapshot_id} 的 {split} 划分为空，无法评测")
 
@@ -278,8 +299,11 @@ def evaluate_models(
                 spec = taskpacks.get(task_type)
                 if callable(spec.score_prediction):
                     scorer = spec.score_prediction
+            # Release both student versions after their final prediction, before another training run.
+            if baseline_model == STUDENT and index == len(examples):
+                prompt_options["unload"] = True
             for role, model in active:
-                response, meta = _call_ollama(base_url, model, prompt, seed=seed)
+                response, meta = _call_ollama(base_url, model, prompt, seed=seed, **prompt_options)
                 role_records[role].append(
                     {
                         "id": example.get("id"),

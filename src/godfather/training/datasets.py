@@ -18,6 +18,7 @@ from typing import Any
 
 from ..db import Database
 from ..util import canonical_json, sha256_text
+from .sections import SECTION_SYSTEM, section_examples
 
 # system prompt 必须与训练目标一致：
 # 训练目标（assistant）是**整篇 .tex 文档**（含导言区、\begin{document}…\end{document}），
@@ -51,6 +52,8 @@ def _example_payload(
 ) -> tuple[str, str, str]:
     """把一条训练样本转成 `(system, user, assistant)`；优先委派给对应的 Cordis 任务包。"""
     task_type = str(example.get("task_type") or "markdown_to_latex")
+    if example.get("paired_section"):
+        return SECTION_SYSTEM, example["input_payload"]["markdown"], example["target_payload"]["tex"]
     if taskpacks is not None and taskpacks.has(task_type):
         spec = taskpacks.get(task_type)
         if callable(spec.format_training_example):
@@ -158,6 +161,7 @@ def prepare_dataset(
     eval_split: str = "dev",
     max_train: int = -1,
     max_eval: int = 32,
+    paired_sections: bool = False,
     taskpacks: Any = None,
 ) -> PreparedDataset:
     validate_training_splits(train_split, eval_split)
@@ -168,7 +172,13 @@ def prepare_dataset(
 
     train_records = [r for r in records if r.get("split") == train_split]
     eval_records = [r for r in records if r.get("split") == eval_split]
-    if max_train and max_train > 0:
+    alignment = {}
+    if paired_sections:
+        train_records, alignment = section_examples(train_records)
+        eval_records, _ = section_examples(eval_records)
+        if not train_records:
+            raise ValueError("训练集没有可配对的章节，请核对 Markdown 和 TeX 的标题，或关闭按标题训练。")
+    elif max_train and max_train > 0:
         train_records = train_records[:max_train]
     if max_eval and max_eval > 0:
         eval_records = eval_records[:max_eval]
@@ -216,6 +226,7 @@ def prepare_dataset(
     system_prompts = {record["messages"][0]["content"] for record in train_messages}
 
     manifest = {
+        **alignment,
         "snapshot_id": snapshot_id,
         "train_split": train_split,
         "eval_split": eval_split,

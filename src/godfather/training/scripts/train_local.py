@@ -68,11 +68,11 @@ def encode_pair(tokenizer, prompt_text: str, answer_text: str, max_len: int) -> 
     return prompt_tail + answer_ids, [-100] * len(prompt_tail) + answer_ids, len(prompt_ids) > keep
 
 
-def prepare_samples(tokenizer, records, max_len: int, review_limit: int):
+def prepare_samples(tokenizer, records, max_len: int, review_limit: int, *, sections=False, limit=-1):
     """一次分词，缓存紧凑的 token 与标签起点。审核仅抽取有完整上下文的不同来源。"""
     samples = []
     candidates = {}
-    empty = oversized = cropped = 0
+    empty = oversized = cropped = long_sections = 0
     for record in records:
         messages = {m["role"]: m["content"] for m in record["messages"]}
         system, user, answer = (messages.get(role, "") for role in ("system", "user", "assistant"))
@@ -86,6 +86,9 @@ def prepare_samples(tokenizer, records, max_len: int, review_limit: int):
             prompt_text = PROMPT_TEMPLATE.format(prompt=prompt, answer="")
 
         ids, labels, truncated = encode_pair(tokenizer, prompt_text, answer, max_len)
+        if sections and truncated:
+            long_sections += 1
+            continue
         if not ids:
             if truncated:
                 oversized += 1
@@ -99,14 +102,18 @@ def prepare_samples(tokenizer, records, max_len: int, review_limit: int):
         elif review_limit:
             group = record.get("source_group_id") or record["id"]
             candidates.setdefault(group, (len(samples) - 1, record["id"], user, answer))
+        if limit > 0 and len(samples) >= limit:
+            break
 
     pool = list(candidates.values())
     count = min(len(pool), review_limit)
     review = [pool[i * len(pool) // count] for i in range(count)]
     stats = {
-        "samples": len(samples), "truncated_samples": cropped, "skipped_samples": empty + oversized,
+        "samples": len(samples), "truncated_samples": cropped, "skipped_samples": empty + oversized + long_sections,
         "dropped_empty_answer_samples": empty, "dropped_oversized_answer_samples": oversized,
     }
+    if sections:
+        stats["oversized_sections"] = long_sections
     return samples, review, stats
 
 
@@ -193,15 +200,19 @@ def main() -> int:
     review_limit = int((config.get("extra") or {}).get("review_samples", 0))
     with train_file.open(encoding="utf-8") as stream:
         records = (json.loads(line) for line in stream if line.strip())
-        samples, reviews, stats = prepare_samples(tokenizer, records, max_len, review_limit)
+        samples, reviews, stats = prepare_samples(
+            tokenizer, records, max_len, review_limit, sections=(config.get("extra") or {}).get("paired_sections"),
+            limit=config.get("max_train_samples", -1),
+        )
     log(
         f"分词预检：可用 {len(samples)} 条，提示词裁剪 {stats['truncated_samples']} 条，"
-        f"跳过空样本 {stats['dropped_empty_answer_samples']} 条，答案过长 {stats['dropped_oversized_answer_samples']} 条",
+        f"跳过空样本 {stats['dropped_empty_answer_samples']} 条，答案过长 {stats['dropped_oversized_answer_samples']} 条，"
+        f"超长章节 {stats.get('oversized_sections', 0)} 条",
         level="warning" if stats["skipped_samples"] or stats["truncated_samples"] else "info",
     )
     if not samples:
         msg = "没有可用的训练样本，请检查输入和答案是否为空。"
-        if stats["dropped_oversized_answer_samples"]:
+        if stats["dropped_oversized_answer_samples"] or stats.get("oversized_sections"):
             msg = f"没有可用样本。完整答案和提示词无法放入 {max_len} 个 token，请增大最大序列长度或拆分材料。"
         emit({"event": "fatal", "message": msg})
         return 3

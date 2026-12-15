@@ -12,6 +12,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -19,7 +20,8 @@ from pathlib import Path
 from ..context import AppContext
 from ..jobs import JobContext
 from ..util import canonical_json, new_id, now_iso
-from .base import TrainingConfig
+from . import student
+from .base import TrainingBackend, TrainingConfig
 from .evaluate import list_ollama_models
 from .datasets import SYSTEM_PROMPT
 
@@ -255,7 +257,12 @@ def export_run(
     )
     resource_heartbeat.__enter__()
 
+    scratch = None
     try:
+        if Path(config.base_model).resolve() == student.directory(ctx.settings).resolve():
+            # 只清理本次导出的临时副本，不删除自选目录或历史产物。
+            scratch = tempfile.TemporaryDirectory(prefix="conversion-", dir=output_dir)
+            merged_dir = Path(scratch.name) / "merged"
         # ---- 1. 合并适配器 ----
         job.emit_event(stage="export", message="合并适配器与基座权重")
         merge_config = output_dir / "merge_config.json"
@@ -273,14 +280,14 @@ def export_run(
         started = time.time()
         code, log = _run(
             [
-            sys.executable,
-            "-m",
-            "godfather.training.scripts.merge_lora",
-            "--config",
-            str(merge_config.resolve()),
-        ],
+                sys.executable,
+                "-m",
+                "godfather.training.scripts.merge_lora",
+                "--config",
+                str(merge_config.resolve()),
+            ],
             cwd=str(output_dir),
-            env=os.environ.copy(),
+            env=TrainingBackend.env_for_run(),
             timeout=3600,
             on_line=lambda line: job.emit_event(stage="export", message=line[:300]),
         )
@@ -324,7 +331,7 @@ def export_run(
                 if cand.exists():
                     convert_script = cand
                     break
-        gguf_path = gguf_dir / "model-f16.gguf"
+        gguf_path = (Path(scratch.name) if scratch else gguf_dir) / "model-f16.gguf"
         job.emit_event(stage="export", message="转换为 GGUF")
         if convert_script is None or not convert_script.exists():
             steps.append(
@@ -434,6 +441,10 @@ def export_run(
         taskpacks = getattr(ctx, "taskpacks", None)
         pack_spec = taskpacks.get_optional(task_type) if taskpacks is not None else None
         effective_system = system_prompt or (pack_spec.system_prompt if pack_spec and pack_spec.system_prompt else SYSTEM_PROMPT)
+        if config.extra.get("paired_sections") and not system_prompt:
+            from .sections import SECTION_SYSTEM
+
+            effective_system = SECTION_SYSTEM
 
         if pack_spec and pack_spec.id != "markdown_to_latex":
             stop_lines = "".join(
@@ -458,6 +469,10 @@ def export_run(
             )
         modelfile.write_text(modelfile_body, encoding="utf-8")
         ollama_binary = ctx.settings.export.ollama_bin or "ollama"
+        if ollama_binary == "ollama" and os.name == "nt" and not shutil.which("ollama"):
+            installed = Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Ollama" / "ollama.exe"
+            if installed.is_absolute() and installed.is_file():
+                ollama_binary = str(installed)
         job.emit_event(stage="export", message=f"导入 Ollama：{name}")
         started = time.time()
         code, log = _run(
@@ -520,8 +535,8 @@ def export_run(
             "training_runs",
             run_id,
             {
-                "merged_path": str(merged_dir),
-                "gguf_path": str(gguf_path),
+                "merged_path": "" if scratch else str(merged_dir),
+                "gguf_path": "" if scratch else str(gguf_path),
                 "quantized_path": str(quantized_path),
                 "ollama_name": name,
                 "updated_at": now_iso(),
@@ -535,6 +550,8 @@ def export_run(
     finally:
         resource_heartbeat.__exit__(None, None, None)
         training_resources.release(ctx.db, training_resources.GPU_RESOURCE, resource_owner)
+        if scratch:
+            scratch.cleanup()
     return {
         "status": "succeeded",
         "model_id": model_id,
@@ -574,9 +591,10 @@ def _verify_registered_template(base_url: str, name: str) -> str:
     """
     try:
         import httpx
+        from ..providers.ollama import ollama_trust_env
 
         response = httpx.post(
-            f"{base_url.rstrip('/')}/api/show", json={"name": name}, timeout=15.0
+            f"{base_url.rstrip('/')}/api/show", json={"name": name}, timeout=15.0, trust_env=ollama_trust_env(base_url)
         )
         response.raise_for_status()
         payload = response.json()

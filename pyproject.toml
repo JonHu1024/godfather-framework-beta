@@ -41,6 +41,8 @@ train = [
     # PyTorch 2.14 Windows/macOS wheels were built with an incompatible 3.15 beta ABI.
     "torch>=2.15,<3; python_version >= '3.15'",
     "transformers>=4.51,<5",
+    # llama.cpp probes SentencePiece before selecting Qwen's BPE vocabulary.
+    "sentencepiece>=0.2.1,<1",
     "peft>=0.15,<0.19",
     "accelerate>=1.6,<2",
 ]

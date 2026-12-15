@@ -319,13 +319,16 @@ def build_teacher_prompt(
     block: dict,
     context: dict,
     preferences: list[Preference],
-    reference_snippets: list[str] | None = None,
+    reference_snippets: list[str | dict] | None = None,
     validation_errors: list[str] | None = None,
     extra_instructions: str = "",
 ) -> str:
     """把策略包中的提示词模板与当前上下文拼装为教师输入。"""
     template = package.prompt_template or DEFAULT_PROMPT_TEMPLATE
-    references = "\n".join(reference_snippets or []) or "（无）"
+    references = "\n".join(
+        item if isinstance(item, str) else canonical_json(item)
+        for item in reference_snippets or []
+    ) or "（无）"
     errors = "\n".join(f"- {e}" for e in (validation_errors or [])) or "（无）"
     payload = {
         "block": canonical_json(block, ensure_ascii=False),

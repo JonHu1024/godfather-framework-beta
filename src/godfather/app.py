@@ -91,6 +91,15 @@ def register_job_handlers(ctx: AppContext) -> None:
             run_id=payload.get("run_id", ""),
         )
 
+    def _prepare_student(job):
+        from .training.student import install
+
+        def progress(done, total, name):
+            job.progress(done, total, "download", name)
+
+        return install(ctx.settings, progress)
+
+    ctx.queue.register("student.prepare", _prepare_student)
     ctx.queue.register("training.run", _handle_training)
     ctx.queue.register("training.export", _handle_export)
     ctx.queue.register("training.evaluate", _handle_evaluation)

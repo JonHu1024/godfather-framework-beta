@@ -125,6 +125,7 @@ def run_training(
             eval_split=config.eval_split,
             max_train=config.max_train_samples,
             max_eval=config.max_eval_samples,
+            paired_sections=bool(config.extra.get("paired_sections")),
             taskpacks=getattr(ctx, "taskpacks", None),
         )
         if prepared.manifest["train_count"] == 0:
@@ -269,7 +270,10 @@ def run_training(
         )
         RUNNING_PROCESSES[run_id] = process
 
-        metrics: dict[str, Any] = {}
+        metrics: dict[str, Any] = {
+            name: prepared.manifest[name] for name in ("aligned_sections", "unmatched_md_sections", "unaligned_documents")
+            if name in prepared.manifest
+        }
         last_emit = 0.0
         log_path = output_dir / "train.log"
         failure_reason = ""

@@ -90,8 +90,9 @@ flowchart LR
    - 通用微调项目直接传带答案的 `.jsonl` / `.json` / `.csv` / 文本。
    - Markdown → LaTeX 项目里，同目录的 `讲义.md` 和 `讲义.tex` 会自动配对。展开文档可「关联 TeX」或「更换 TeX」。配对的 TeX 是训练答案，单独导入的「参考样例」只供对照。没有配对时，系统会尝试转换并检查结果。
    - 导入时可在工作区切换页面，完成后回到「材料」检查失败项。勾选多个文件或点「全选」后可「批量删除」。已冻结的训练快照仍保留。
-3. **试跑与正式训练**（左侧 **「训练」**）：填好包含 `config.json` 与 `.safetensors` 权重的本地基座目录，建议先点「试跑 3 步」确认环境、显存和 loss 正常，再点「开始训练」。每轮默认从基座模型开始，使用当前项目累计的可用材料。页面会显示有效样本、训练损失和用时。若提示答案过长，请增大「训练设置」中的最大序列长度，或将原文和对应答案一起拆分。
-4. **审核与修正**。在「待决策」对照原文、参考答案和模型输出。结果正确就点「无需修改」，有问题就描述缺陷并点「保存缺陷」。需要标出具体位置时，在「批注工作台」框选 PDF 区域或划选 TeX 源码。保存意见不会自动改写训练答案，请先更换 TeX 或重新导入修正后的语料，再开始下一轮。
+3. **试跑与正式训练**。打开「训练」，点「准备训练权重」下载 Qwen2.5-1.5B Instruct（约 3.1 GB），也可自选本地基座目录。长篇 Markdown 与 TeX 可按对应标题训练，模型会学习生成章节片段。需要完整文档时取消勾选。先「试跑 3 步」检查显存、有效样本和损失，再「开始训练」。每轮从基座开始，使用项目累计的可用材料。
+4. **审核与修正**。默认由外部 Agent 抽检。展开「交给 Agent 审核」，复制任务给能访问本机的 Agent。它提交后，你只需在「待决策」核对疑点、标注缺陷。批注不会自动改写答案，请先更换配对 TeX 或补充修正语料，再开始下一轮。
+5. **本地使用**。安装 Ollama 后运行 `ollama pull qwen2.5:1.5b` 准备原始学生。训练后点「导出到 Ollama」保存独立版本，有开发集时可与原始学生对比。详见[学生模型与 Agent 教师](docs/10-qwen-student.md)。
 
 > 抽检每轮最多查看 5 条训练样本。想知道模型能否处理新文档，请用未参与训练的材料做[配对评测](docs/08-m1-training.md)。[本次 Beta 验证](docs/09-beta-verification.md)记录了单卡训练、留出样本对比和教师误报情况。
 
@@ -109,7 +110,9 @@ flowchart LR
 | 导入材料或关联配对 TeX | `POST /api/projects/{id}/materials`（关联 TeX 传 `kind=target_tex` 和 `source_id`） |
 | 批量删除材料 | `POST /api/projects/{id}/materials/batch-delete`（传 `items: [{kind, id}]`） |
 | 批量生成预览 | `POST /api/projects/{id}/generations/batch`（传 `document_ids` 与 `mode`） |
-| 启动一轮材料准备+训练+抽检 | `POST /api/projects/{id}/rounds`（传 `base_model`、`mode`=`smoke`/`train`、`review`） |
+| 准备 Qwen 学生权重 | `POST /api/projects/{id}/rounds/prepare-student` |
+| 启动一轮材料准备、训练和抽检 | `POST /api/projects/{id}/rounds`，例如 `{"mode":"smoke","reviewer":"agent","paired_sections":true}`（章节模式仅限 LaTeX） |
+| Agent 领取与提交 | `POST /api/projects/{id}/agent-reviews/claim` 与 `POST /api/projects/{id}/agent-reviews/{review_id}/submit`，见[示例](docs/10-qwen-student.md) |
 | 快速查看材料数、配对数和近期轮次摘要 | `GET /api/projects/{id}/rounds/overview`，按需用 `GET /api/jobs/{job_id}` 读取材料明细 |
 | 查看轮次进度或订阅事件 | `GET /api/projects/{id}/rounds` 或 `GET /api/events?project_id={id}` |
 | 读取待人工确认的问题 | `GET /api/projects/{id}/questions` |

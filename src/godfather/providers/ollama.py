@@ -18,6 +18,11 @@ from .base import (
 )
 
 
+def ollama_trust_env(base_url: str) -> bool:
+    """Keep local inference requests off system proxies, including Windows proxy settings."""
+    return httpx.URL(base_url).host not in {"127.0.0.1", "localhost", "::1"}
+
+
 class OllamaProvider(Provider):
     name = "ollama"
     protocol = "ollama"
@@ -55,7 +60,7 @@ class OllamaProvider(Provider):
         只记 tag 等于没记 —— 这正是 DeepInfer 里"固定模型修订"要解决的问题。
         """
         try:
-            response = httpx.get(f"{self.base_url}/api/tags", timeout=5.0)
+            response = httpx.get(f"{self.base_url}/api/tags", timeout=5.0, trust_env=ollama_trust_env(self.base_url))
             response.raise_for_status()
             payload = response.json()
         except Exception:
@@ -108,7 +113,7 @@ class OllamaProvider(Provider):
 
     def healthcheck(self) -> tuple[bool, str]:
         try:
-            response = httpx.get(f"{self.base_url}/api/tags", timeout=5.0)
+            response = httpx.get(f"{self.base_url}/api/tags", timeout=5.0, trust_env=ollama_trust_env(self.base_url))
             response.raise_for_status()
         except Exception as exc:
             return False, f"Ollama 不可达：{type(exc).__name__}: {exc}"
@@ -159,6 +164,7 @@ class OllamaProvider(Provider):
         try:
             response = httpx.post(
                 f"{self.base_url}/api/chat",
+                trust_env=ollama_trust_env(self.base_url),
                 json=payload,
                 timeout=request.timeout_seconds or self.timeout_seconds,
             )
@@ -253,6 +259,7 @@ class OllamaProvider(Provider):
             try:
                 resp = httpx.post(
                     f"{self.base_url}/api/generate",
+                    trust_env=ollama_trust_env(self.base_url),
                     json={"model": name, "prompt": "", "keep_alive": 0, "stream": False},
                     timeout=10.0,
                 )
@@ -267,7 +274,7 @@ class OllamaProvider(Provider):
     def list_running_models(self) -> list[str]:
         """列出当前正加载在 Ollama 显存/内存中的模型。"""
         try:
-            resp = httpx.get(f"{self.base_url}/api/ps", timeout=5.0)
+            resp = httpx.get(f"{self.base_url}/api/ps", timeout=5.0, trust_env=ollama_trust_env(self.base_url))
             resp.raise_for_status()
             payload = resp.json()
         except Exception:

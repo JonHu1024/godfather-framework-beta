@@ -10,7 +10,7 @@ from ..context import AppContext
 from ..jobs import JobContext, JobPaused, PermanentJobError
 from ..providers.base import ProviderRequest
 from ..taskpacks.latex.pipeline import _record_training_example, load_blocks, parse_json_object
-from ..util import canonical_json, now_iso, sha256_text
+from ..util import canonical_json, new_id, now_iso, sha256_text
 from .base import TrainingConfig
 from .review import REVIEW_PROMPT, matches_reference, review_issue
 from .runner import run_training, start_run
@@ -29,13 +29,29 @@ def _stop_if_cancelled(ctx: AppContext, job: JobContext) -> None:
 
 def _question(ctx: AppContext, job: JobContext, title: str, key: str, context: dict) -> str:
     review_scope = context.get("run_id") or job.job_id
+    return _create_card(ctx, job.project_id, review_scope, title, key, context)
+
+
+def _create_card(ctx, project_id, review_scope, title, key, context):
     card_id = "q-" + sha256_text(f"{review_scope}:{key}")[-24:]
     ctx.db.execute(
         "INSERT OR IGNORE INTO question_cards(id, project_id, job_id, question, context_json, created_at) "
         "VALUES(?,?,NULL,?,?,?)",
-        (card_id, job.project_id, title, canonical_json(context), now_iso()),
+        (card_id, project_id, title, canonical_json(context), now_iso()),
     )
     return card_id
+
+
+def review_card(ctx, project_id, run_id, example_id, sample, reason):
+    artifacts = {
+        key: ctx.store.put_bytes(project_id, "round_review", value.encode("utf-8"), media_type="text/plain")["id"]
+        for key, value in sample.items() if value
+    }
+    return _create_card(ctx, project_id, run_id, "请标注模型输出中的缺陷", str(example_id), {
+        "kind": "training_review", "run_id": run_id, "reason": reason[:2000],
+        "source_artifact_id": artifacts.get("input"), "reference_artifact_id": artifacts.get("reference"),
+        "candidate_artifact_id": artifacts.get("prediction"), "example_id": example_id,
+    })
 
 
 def _prepare_pair(ctx: AppContext, job: JobContext, source: dict, policy_version: str) -> None:
@@ -138,6 +154,9 @@ def review_predictions(ctx: AppContext, job: JobContext, run_id: str, provider: 
         return {"status": "unavailable", "detail": "没有保留完整输入的审核样本。请增大最大序列长度或拆分材料。"}
     counts = {"passed": 0, "needs_review": 0, "unavailable": 0, "reference_matches": 0}
     last_error = ""
+    agent = job.payload.get("reviewer") == "agent"
+    if agent:
+        counts["agent_pending"] = 0
     for index, item in enumerate(predictions, 1):
         _stop_if_cancelled(ctx, job)
         job.progress(index - 1, len(predictions), "teacher_review", f"教师审核 {index}/{len(predictions)}")
@@ -154,6 +173,14 @@ def review_predictions(ctx: AppContext, job: JobContext, run_id: str, provider: 
             "原文或产物过长，请人工核对完整内容" if sum(map(len, sample.values())) > 18000
             else review_issue(sample["reference"], sample["prediction"])
         )
+        if agent:
+            ctx.db.execute(
+                "INSERT INTO agent_reviews(id,project_id,run_id,example_id,sample_json,hint,created_at) "
+                "VALUES(?,?,?,?,?,?,?) ON CONFLICT(run_id,example_id) DO NOTHING",
+                (new_id("review"), project_id, run_id, str(item["id"]), canonical_json(sample), issue, now_iso()),
+            )
+            counts["agent_pending"] += 1
+            continue
         if issue:
             decision = {"verdict": "needs_human", "reason": issue}
         else:
@@ -180,18 +207,11 @@ def review_predictions(ctx: AppContext, job: JobContext, run_id: str, provider: 
         if decision["verdict"] in {"pass", "minor"}:
             counts["passed"] += 1
             continue
-        artifacts = {
-            key: ctx.store.put_bytes(project_id, "round_review", value.encode("utf-8"), media_type="text/plain")["id"]
-            for key, value in sample.items() if value
-        }
-        _question(ctx, job, "请标注模型输出中的缺陷", str(item["id"]), {
-            "kind": "training_review", "run_id": run_id, "reason": str(decision.get("reason") or "")[:2000],
-            "source_artifact_id": artifacts.get("input"), "reference_artifact_id": artifacts.get("reference"),
-            "candidate_artifact_id": artifacts.get("prediction"), "example_id": item["id"],
-        })
+        review_card(ctx, project_id, run_id, item["id"], sample, str(decision.get("reason") or ""))
         counts["needs_review"] += 1
     job.progress(len(predictions), len(predictions), "teacher_review", "审核抽样结束")
-    return {"status": "partial" if counts["unavailable"] else "complete", "detail": last_error, **counts}
+    status = "partial" if counts["unavailable"] else "complete"
+    return {"status": "pending" if counts.get("agent_pending") else status, "detail": last_error, **counts}
 
 
 def _finish_round(ctx: AppContext, job: JobContext, result: dict, config: TrainingConfig | None) -> dict:

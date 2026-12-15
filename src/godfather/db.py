@@ -253,6 +253,24 @@ CREATE TABLE IF NOT EXISTS training_runs (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS agent_reviews (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    run_id TEXT NOT NULL REFERENCES training_runs(id) ON DELETE CASCADE,
+    example_id TEXT NOT NULL,
+    sample_json TEXT NOT NULL,
+    hint TEXT NOT NULL DEFAULT '',
+    lease_hash TEXT NOT NULL DEFAULT '',
+    lease_until INTEGER NOT NULL DEFAULT 0,
+    verdict TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    question_id TEXT,
+    created_at TEXT NOT NULL,
+    decided_at TEXT,
+    UNIQUE(run_id, example_id)
+);
+CREATE INDEX IF NOT EXISTS idx_agent_reviews_queue ON agent_reviews(project_id, verdict, lease_until);
+
 CREATE TABLE IF NOT EXISTS evaluation_runs (
     id TEXT PRIMARY KEY,
     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
